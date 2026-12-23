@@ -285,3 +285,40 @@ func BenchmarkDiffLines5000(b *testing.B) {
 		}
 	}
 }
+
+func TestDiffCharsInlineModeAndFormatRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	oldSpans, newSpans := diff.DiffChars("foobar", "foobaz")
+	if len(oldSpans) != 1 || "foobar"[oldSpans[0].Start:oldSpans[0].End] != "r" {
+		t.Fatalf("oldSpans = %+v", oldSpans)
+	}
+	if len(newSpans) != 1 || "foobaz"[newSpans[0].Start:newSpans[0].End] != "z" {
+		t.Fatalf("newSpans = %+v", newSpans)
+	}
+
+	oldLines := []string{"a", "b", "c", "d", "e", "f", "g", "h", "i", "j"}
+	newLines := []string{"a", "B", "c", "d", "e", "f", "g", "h", "I", "j"}
+	raw := diff.FormatUnifiedDiff("demo.txt", "demo.txt", oldLines, newLines, 1)
+	patches := diff.ParseUnifiedDiff(raw)
+	if len(patches) != 1 || len(patches[0].Hunks) != 2 {
+		t.Fatalf("round-trip parsed patches = %+v\nraw:\n%s", patches, raw)
+	}
+
+	ds := diff.New(buffer.New(strings.Join(oldLines, "\n")), buffer.New(strings.Join(newLines, "\n")), nil)
+	ds.SetInlineMode(diff.InlineNone)
+	for _, r := range ds.Rows() {
+		if len(r.OldSpans) > 0 || len(r.NewSpans) > 0 {
+			t.Fatalf("expected no inline spans under InlineNone, got %+v", r)
+		}
+	}
+	ds.SetInlineMode(diff.InlineChar)
+	if marks := ds.ScrollMarks(); len(marks) != 2 {
+		t.Fatalf("ScrollMarks = %d, want 2", len(marks))
+	}
+	hunk0Patch := ds.FormatHunkPatch("demo.txt", "demo.txt", 0)
+	hp := diff.ParseUnifiedDiff(hunk0Patch)
+	if len(hp) != 1 || len(hp[0].Hunks) != 1 {
+		t.Fatalf("FormatHunkPatch failed round-trip:\n%s", hunk0Patch)
+	}
+}

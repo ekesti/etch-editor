@@ -47,6 +47,15 @@ type InlineSpan struct {
 	End   int
 }
 
+// InlineMode selects how intra-line changes are highlighted on modified pairs.
+type InlineMode uint8
+
+const (
+	InlineWord InlineMode = iota
+	InlineChar
+	InlineNone
+)
+
 // Options configures line comparison behavior.
 type Options struct {
 	IgnoreWhitespace bool
@@ -360,4 +369,44 @@ func decodeRuneAt(s string, i int) (rune, int) {
 		return r, len(string(r))
 	}
 	return 0, 1
+}
+
+// DiffChars computes rune-level inline diff spans between two single lines.
+// Returned spans are byte ranges in oldLine and newLine respectively.
+func DiffChars(oldLine, newLine string) (oldSpans, newSpans []InlineSpan) {
+	if oldLine == newLine {
+		return nil, nil
+	}
+	splitRunes := func(s string) ([]string, []InlineSpan) {
+		var strs []string
+		var spans []InlineSpan
+		for i := 0; i < len(s); {
+			_, sz := decodeRuneAt(s, i)
+			if sz <= 0 {
+				sz = 1
+			}
+			strs = append(strs, s[i:i+sz])
+			spans = append(spans, InlineSpan{Start: i, End: i + sz})
+			i += sz
+		}
+		return strs, spans
+	}
+	a, oldToks := splitRunes(oldLine)
+	b, newToks := splitRunes(newLine)
+	hunks := DiffLines(a, b, Options{})
+	for _, h := range hunks {
+		if h.OldStart < h.OldEnd {
+			oldSpans = appendMergedSpan(oldSpans, InlineSpan{
+				Start: oldToks[h.OldStart].Start,
+				End:   oldToks[h.OldEnd-1].End,
+			})
+		}
+		if h.NewStart < h.NewEnd {
+			newSpans = appendMergedSpan(newSpans, InlineSpan{
+				Start: newToks[h.NewStart].Start,
+				End:   newToks[h.NewEnd-1].End,
+			})
+		}
+	}
+	return oldSpans, newSpans
 }

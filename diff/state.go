@@ -53,6 +53,37 @@ const (
 	SideOld
 )
 
+// LineRange identifies an inclusive 0-based line selection on one side of a diff
+// (e.g., for multi-line PR review comments).
+type LineRange struct {
+	Side  DiffSide
+	Start int
+	End   int
+}
+
+// Normalized returns r with Start <= End.
+func (r LineRange) Normalized() LineRange {
+	if r.Start > r.End {
+		r.Start, r.End = r.End, r.Start
+	}
+	return r
+}
+
+// Flag places a semantic marker/badge on a specific diff line.
+type Flag struct {
+	Side  DiffSide
+	Line  int
+	Label string
+	Role  model.StyleRole
+	RGBA  uint32
+}
+
+// ScrollMark places a tick mark on the DiffView overview scrollbar.
+type ScrollMark struct {
+	Row  int
+	Role model.StyleRole
+}
+
 // ReviewBlock is an arbitrary caller-owned inter-line block (such as a code
 // review comment thread) anchored to a line on either side of the diff.
 type ReviewBlock struct {
@@ -89,6 +120,7 @@ type DiffState struct {
 	NewEditor *model.State
 
 	Mode             Mode
+	InlineMode       InlineMode
 	Editable         bool
 	EditableOriginal bool
 	IgnoreWhitespace bool
@@ -96,6 +128,8 @@ type DiffState struct {
 	ExpansionLines   int
 	ExpandUnchanged  bool
 	SplitRatio       float32
+
+	SelectedRange *LineRange
 
 	oldVer    uint64
 	newVer    uint64
@@ -106,6 +140,7 @@ type DiffState struct {
 	hunks       []Hunk
 	rows        []DiffRow
 	blocks      []ReviewBlock
+	flags       []Flag
 	expanded    map[int]expandRange // keyed by unchanged gap OldStart
 	patchOldNum []int               // optional 1-based display line numbers from SetPatch
 	patchNewNum []int
@@ -272,6 +307,64 @@ func (d *DiffState) SetBlocks(blocks []ReviewBlock) {
 	d.blocks = slices.Clone(blocks)
 	d.version++
 	d.rebuildRows()
+}
+
+// SetInlineMode switches intra-line diff highlighting (InlineWord, InlineChar, InlineNone).
+func (d *DiffState) SetInlineMode(m InlineMode) {
+	if d.InlineMode == m {
+		return
+	}
+	d.InlineMode = m
+	d.version++
+	d.rebuildRows()
+}
+
+// SetFlags replaces line-level review flags on either side of the diff.
+func (d *DiffState) SetFlags(flags []Flag) {
+	d.flags = slices.Clone(flags)
+	d.version++
+}
+
+// Flags returns all configured diff line flags.
+func (d *DiffState) Flags() []Flag { return d.flags }
+
+// SetSelectedRange sets or clears the active multi-line diff gutter selection.
+func (d *DiffState) SetSelectedRange(r *LineRange) {
+	if r == nil {
+		d.SelectedRange = nil
+	} else {
+		nr := r.Normalized()
+		d.SelectedRange = &nr
+	}
+	d.version++
+}
+
+// ScrollMarks returns overview scrollbar ticks for all changed rows.
+func (d *DiffState) ScrollMarks() []ScrollMark {
+	d.Sync()
+	var marks []ScrollMark
+	for i, r := range d.rows {
+		switch r.Kind {
+		case RowAdded:
+			marks = append(marks, ScrollMark{Row: i, Role: model.RoleAdded})
+		case RowDeleted:
+			marks = append(marks, ScrollMark{Row: i, Role: model.RoleDeleted})
+		case RowModified:
+			marks = append(marks, ScrollMark{Row: i, Role: model.RoleModified})
+		}
+	}
+	return marks
+}
+
+// FormatHunkPatch returns a git-apply-compatible unified diff for hunk idx alone.
+func (d *DiffState) FormatHunkPatch(oldPath, newPath string, hunkIdx int) string {
+	d.Sync()
+	if hunkIdx < 0 || hunkIdx >= len(d.hunks) {
+		return ""
+	}
+	oldLines := splitSnapshotLines(d.Old.Snapshot())
+	newLines := splitSnapshotLines(d.New.Snapshot())
+	return FormatSingleHunkPatch(oldPath, newPath, oldLines, newLines, d.hunks[hunkIdx], d.ContextLines)
 }
 
 // Version returns a monotonic revision counter incremented whenever hunks or rows change.
@@ -633,14 +726,18 @@ func (d *DiffState) rebuildRows() {
 		oldCount := h.OldEnd - h.OldStart
 		newCount := h.NewEnd - h.NewStart
 
-		// Compute word-level inline spans for paired lines.
+		// Compute intra-line spans for paired lines according to InlineMode.
 		pairCount := min(oldCount, newCount)
 		oldSpans := make([][]InlineSpan, pairCount)
 		newSpans := make([][]InlineSpan, pairCount)
-		for k := 0; k < pairCount; k++ {
-			os, ns := DiffWords(oldLines[h.OldStart+k], newLines[h.NewStart+k])
-			oldSpans[k] = os
-			newSpans[k] = ns
+		if d.InlineMode != InlineNone {
+			for k := 0; k < pairCount; k++ {
+				if d.InlineMode == InlineChar {
+					oldSpans[k], newSpans[k] = DiffChars(oldLines[h.OldStart+k], newLines[h.NewStart+k])
+				} else {
+					oldSpans[k], newSpans[k] = DiffWords(oldLines[h.OldStart+k], newLines[h.NewStart+k])
+				}
+			}
 		}
 
 		if d.Mode == ModeSplit {

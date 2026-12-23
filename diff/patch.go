@@ -210,3 +210,194 @@ func parseRangeSpec(s string, prefix byte) (start, count int, ok bool) {
 	}
 	return a, 1, true
 }
+
+// Format renders fp back into a standard git-compatible unified diff string.
+func (fp FilePatch) Format() string {
+	var b strings.Builder
+	oldP := fp.OldPath
+	if oldP == "" {
+		oldP = "/dev/null"
+	} else {
+		oldP = "a/" + oldP
+	}
+	newP := fp.NewPath
+	if newP == "" {
+		newP = "/dev/null"
+	} else {
+		newP = "b/" + newP
+	}
+	b.WriteString("--- " + oldP + "\n")
+	b.WriteString("+++ " + newP + "\n")
+	for _, h := range fp.Hunks {
+		if h.Header != "" {
+			b.WriteString(h.Header)
+		} else {
+			b.WriteString(formatHunkHeader(h.OldStart, h.OldCount, h.NewStart, h.NewCount))
+		}
+		b.WriteByte('\n')
+		for _, l := range h.Lines {
+			switch l.Kind {
+			case PatchAdd:
+				b.WriteByte('+')
+			case PatchDelete:
+				b.WriteByte('-')
+			default:
+				b.WriteByte(' ')
+			}
+			b.WriteString(l.Text)
+			b.WriteByte('\n')
+		}
+	}
+	return b.String()
+}
+
+// FormatUnifiedDiff produces a standard git-apply-compatible unified diff
+// between oldLines and newLines with the requested number of context lines.
+func FormatUnifiedDiff(oldPath, newPath string, oldLines, newLines []string, contextLines int) string {
+	hunks := DiffLines(oldLines, newLines, Options{})
+	if len(hunks) == 0 {
+		return ""
+	}
+	if contextLines < 0 {
+		contextLines = 3
+	}
+	// Group hunks whose context windows overlap.
+	type group struct {
+		hunks []Hunk
+	}
+	var groups []group
+	for _, h := range hunks {
+		if len(groups) > 0 {
+			prev := groups[len(groups)-1].hunks[len(groups[len(groups)-1].hunks)-1]
+			if h.OldStart-prev.OldEnd <= contextLines*2 && h.NewStart-prev.NewEnd <= contextLines*2 {
+				groups[len(groups)-1].hunks = append(groups[len(groups)-1].hunks, h)
+				continue
+			}
+		}
+		groups = append(groups, group{hunks: []Hunk{h}})
+	}
+
+	fp := FilePatch{OldPath: oldPath, NewPath: newPath}
+	for _, g := range groups {
+		first := g.hunks[0]
+		last := g.hunks[len(g.hunks)-1]
+		oStart := max(first.OldStart-contextLines, 0)
+		nStart := max(first.NewStart-contextLines, 0)
+		oEnd := min(last.OldEnd+contextLines, len(oldLines))
+		nEnd := min(last.NewEnd+contextLines, len(newLines))
+
+		ph := PatchHunk{
+			OldStart: oStart + 1,
+			OldCount: oEnd - oStart,
+			NewStart: nStart + 1,
+			NewCount: nEnd - nStart,
+		}
+		if ph.OldCount == 0 {
+			ph.OldStart = oStart
+		}
+		if ph.NewCount == 0 {
+			ph.NewStart = nStart
+		}
+		ph.Header = formatHunkHeader(ph.OldStart, ph.OldCount, ph.NewStart, ph.NewCount)
+
+		co, cn := oStart, nStart
+		for _, h := range g.hunks {
+			for co < h.OldStart && cn < h.NewStart {
+				ph.Lines = append(ph.Lines, PatchLine{
+					Kind:    PatchContext,
+					Text:    oldLines[co],
+					OldLine: co + 1,
+					NewLine: cn + 1,
+				})
+				co++
+				cn++
+			}
+			for co < h.OldEnd {
+				ph.Lines = append(ph.Lines, PatchLine{
+					Kind:    PatchDelete,
+					Text:    oldLines[co],
+					OldLine: co + 1,
+				})
+				co++
+			}
+			for cn < h.NewEnd {
+				ph.Lines = append(ph.Lines, PatchLine{
+					Kind:    PatchAdd,
+					Text:    newLines[cn],
+					NewLine: cn + 1,
+				})
+				cn++
+			}
+		}
+		for co < oEnd && cn < nEnd {
+			ph.Lines = append(ph.Lines, PatchLine{
+				Kind:    PatchContext,
+				Text:    oldLines[co],
+				OldLine: co + 1,
+				NewLine: cn + 1,
+			})
+			co++
+			cn++
+		}
+		fp.Hunks = append(fp.Hunks, ph)
+	}
+	return fp.Format()
+}
+
+// FormatSingleHunkPatch builds a standalone unified diff patch containing only
+// hunk h (used for partial hunk staging / git apply --cached).
+func FormatSingleHunkPatch(oldPath, newPath string, oldLines, newLines []string, h Hunk, contextLines int) string {
+	if contextLines < 0 {
+		contextLines = 3
+	}
+	oStart := max(h.OldStart-contextLines, 0)
+	nStart := max(h.NewStart-contextLines, 0)
+	oEnd := min(h.OldEnd+contextLines, len(oldLines))
+	nEnd := min(h.NewEnd+contextLines, len(newLines))
+
+	ph := PatchHunk{
+		OldStart: oStart + 1,
+		OldCount: oEnd - oStart,
+		NewStart: nStart + 1,
+		NewCount: nEnd - nStart,
+	}
+	if ph.OldCount == 0 {
+		ph.OldStart = oStart
+	}
+	if ph.NewCount == 0 {
+		ph.NewStart = nStart
+	}
+	ph.Header = formatHunkHeader(ph.OldStart, ph.OldCount, ph.NewStart, ph.NewCount)
+
+	for i, j := oStart, nStart; i < h.OldStart && j < h.NewStart; i, j = i+1, j+1 {
+		ph.Lines = append(ph.Lines, PatchLine{Kind: PatchContext, Text: oldLines[i], OldLine: i + 1, NewLine: j + 1})
+	}
+	for i := h.OldStart; i < h.OldEnd; i++ {
+		ph.Lines = append(ph.Lines, PatchLine{Kind: PatchDelete, Text: oldLines[i], OldLine: i + 1})
+	}
+	for j := h.NewStart; j < h.NewEnd; j++ {
+		ph.Lines = append(ph.Lines, PatchLine{Kind: PatchAdd, Text: newLines[j], NewLine: j + 1})
+	}
+	for i, j := h.OldEnd, h.NewEnd; i < oEnd && j < nEnd; i, j = i+1, j+1 {
+		ph.Lines = append(ph.Lines, PatchLine{Kind: PatchContext, Text: oldLines[i], OldLine: i + 1, NewLine: j + 1})
+	}
+	return FilePatch{OldPath: oldPath, NewPath: newPath, Hunks: []PatchHunk{ph}}.Format()
+}
+
+func formatHunkHeader(oldStart, oldCount, newStart, newCount int) string {
+	var b strings.Builder
+	b.WriteString("@@ -")
+	b.WriteString(strconv.Itoa(oldStart))
+	if oldCount != 1 {
+		b.WriteByte(',')
+		b.WriteString(strconv.Itoa(oldCount))
+	}
+	b.WriteString(" +")
+	b.WriteString(strconv.Itoa(newStart))
+	if newCount != 1 {
+		b.WriteByte(',')
+		b.WriteString(strconv.Itoa(newCount))
+	}
+	b.WriteString(" @@")
+	return b.String()
+}
