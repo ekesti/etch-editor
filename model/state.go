@@ -25,6 +25,25 @@ const (
 	WrapIndentDeeper
 )
 
+// CursorShape controls the visual shape of carets (e.g., for Vim modal modes).
+type CursorShape uint8
+
+const (
+	CursorBar CursorShape = iota
+	CursorBlock
+	CursorUnderline
+)
+
+// WhitespaceMode controls invisible space/tab rendering.
+type WhitespaceMode uint8
+
+const (
+	WhitespaceNone WhitespaceMode = iota
+	WhitespaceSelection
+	WhitespaceTrailing
+	WhitespaceAll
+)
+
 // Options configures a headless editor State. Zero values match standard IDE defaults.
 type Options struct {
 	ReadOnly            bool
@@ -34,7 +53,11 @@ type Options struct {
 	SoftWrap            bool
 	WrapColumn          int
 	WrapIndent          WrapIndentMode
+	WrapGuides          []int
 	LineNumbers         LineNumbersMode
+	CursorShape         CursorShape
+	Whitespace          WhitespaceMode
+	NoInputMethod       bool
 	ScrollMargin        int
 	NoFolding           bool
 	AutoCloseBrackets   bool
@@ -56,8 +79,12 @@ type State struct {
 	syncedVer      uint64
 	syncedResetCnt uint64
 	sels           []Selection
+	selStack       []Selection
 	primary        int
 	rev            uint64
+
+	semanticVer    uint64
+	semanticTokens map[int][]syntax.SemanticToken
 
 	// Fold state (sorted, non-overlapping collapsed ranges).
 	folds           []syntax.FoldRange
@@ -311,12 +338,37 @@ func (st *State) GoTo(pos buffer.Pos) {
 	}
 }
 
-// LineTokens appends syntax tokens for 0-based buffer line into dst.
+// SetSemanticTokens installs an LSP semantic token overlay for buffer version
+// ver. Tokens are merged atop lexical tokens in LineTokens while snap.Version()
+// matches ver; edits automatically fall back cleanly to lexical tokens until
+// the next semantic token response arrives.
+func (st *State) SetSemanticTokens(ver uint64, byLine map[int][]syntax.SemanticToken) {
+	st.semanticVer = ver
+	st.semanticTokens = byLine
+	st.bumpRev()
+}
+
+// ClearSemanticTokens removes any installed LSP semantic token overlay.
+func (st *State) ClearSemanticTokens() {
+	st.semanticTokens = nil
+	st.semanticVer = 0
+	st.bumpRev()
+}
+
+// LineTokens appends syntax tokens for 0-based buffer line into dst, merging
+// any active LSP SemanticTokens for snap.Version().
 func (st *State) LineTokens(snap buffer.Snapshot, line int, dst []syntax.Token) []syntax.Token {
-	if st.highlighter == nil {
-		return dst
+	if st.highlighter != nil {
+		dst = st.highlighter.LineTokens(snap, line, dst)
 	}
-	return st.highlighter.LineTokens(snap, line, dst)
+	if len(st.semanticTokens) > 0 && st.semanticVer == snap.Version() {
+		if ov := st.semanticTokens[line]; len(ov) > 0 {
+			lineLen := len(snap.Line(line))
+			base := append([]syntax.Token(nil), dst...)
+			dst = syntax.MergeTokens(base, ov, lineLen, dst[:0])
+		}
+	}
+	return dst
 }
 
 // MatchedBrackets returns the matching bracket pair around the primary caret (if any).

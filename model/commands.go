@@ -41,6 +41,8 @@ const (
 	CmdSelectAll
 	CmdSelectWord
 	CmdSelectLine
+	CmdSelectLarger
+	CmdSelectSmaller
 	// Multi-cursor
 	CmdAddCursorAbove
 	CmdAddCursorBelow
@@ -88,6 +90,7 @@ const (
 	CmdOpenGoToLine
 	CmdTriggerCompletion
 	CmdTriggerHover
+	CmdToggleWordWrap
 )
 
 // Run executes a built-in Command on st and returns whether the command was handled.
@@ -231,6 +234,14 @@ func (st *State) Run(cmd Command) bool {
 	case CmdTriggerHover:
 		st.Hover.Requested = true
 		st.Hover.Offset = st.sels[st.primary].Head
+		st.bumpRev()
+	case CmdSelectLarger:
+		return st.selectLarger()
+	case CmdSelectSmaller:
+		return st.selectSmaller()
+	case CmdToggleWordWrap:
+		st.Options.SoftWrap = !st.Options.SoftWrap
+		st.displayDirty = true
 		st.bumpRev()
 	default:
 		return false

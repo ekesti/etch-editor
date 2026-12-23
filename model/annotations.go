@@ -113,6 +113,20 @@ type ScrollMark struct {
 	Priority uint8
 }
 
+// Canonical completion item kinds matching LSP CompletionItemKind names.
+const (
+	CompletionKindText     = "text"
+	CompletionKindFunction = "function"
+	CompletionKindMethod   = "method"
+	CompletionKindField    = "field"
+	CompletionKindVariable = "variable"
+	CompletionKindType     = "type"
+	CompletionKindConstant = "constant"
+	CompletionKindKeyword  = "keyword"
+	CompletionKindModule   = "module"
+	CompletionKindSnippet  = "snippet"
+)
+
 // CompletionItem describes one autocomplete candidate supplied by an LSP or app.
 type CompletionItem struct {
 	Label           string
