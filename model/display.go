@@ -412,22 +412,66 @@ func wrapLineSegments(line string, maxCols, tabSize int, mode WrapIndentMode) []
 // textDocument/foldingRange), overriding the language's built-in Folder when non-empty.
 func (st *State) SetManualFoldRanges(ranges []syntax.FoldRange) {
 	st.manualFolds = slices.Clone(ranges)
+	slices.SortFunc(st.manualFolds, func(a, b syntax.FoldRange) int {
+		if a.StartLine != b.StartLine {
+			return cmp.Compare(a.StartLine, b.StartLine)
+		}
+		return cmp.Compare(a.EndLine, b.EndLine)
+	})
+	st.availFoldsValid = false
 	st.bumpRev()
 }
 
-// AvailableFoldRanges returns all foldable ranges for the current snapshot.
-func (st *State) AvailableFoldRanges() []syntax.FoldRange {
+func (st *State) cachedAvailableFolds() []syntax.FoldRange {
 	if st.Options.NoFolding {
 		return nil
 	}
 	if len(st.manualFolds) > 0 {
-		return slices.Clone(st.manualFolds)
+		return st.manualFolds
 	}
-	folder := st.Language().Folder
+	snap := st.Snapshot()
+	lang := st.Language()
+	if st.availFoldsValid && st.availFoldsVer == snap.Version() && st.availFoldsLang == lang && st.availFoldsTab == st.Options.TabSize {
+		return st.availFolds
+	}
+	folder := lang.Folder
 	if folder == nil {
 		folder = syntax.IndentFolder{TabSize: st.Options.TabSize}
 	}
-	return folder.FoldRanges(st.Snapshot())
+	ranges := folder.FoldRanges(snap)
+	slices.SortFunc(ranges, func(a, b syntax.FoldRange) int {
+		if a.StartLine != b.StartLine {
+			return cmp.Compare(a.StartLine, b.StartLine)
+		}
+		return cmp.Compare(a.EndLine, b.EndLine)
+	})
+	st.availFolds = ranges
+	st.availFoldsVer = snap.Version()
+	st.availFoldsLang = lang
+	st.availFoldsTab = st.Options.TabSize
+	st.availFoldsValid = true
+	return st.availFolds
+}
+
+// AvailableFoldRanges returns all foldable ranges for the current snapshot.
+func (st *State) AvailableFoldRanges() []syntax.FoldRange {
+	return slices.Clone(st.cachedAvailableFolds())
+}
+
+// HasFoldableAt reports in O(log F) with zero allocations whether a foldable
+// region begins at 0-based line.
+func (st *State) HasFoldableAt(line int) bool {
+	ranges := st.cachedAvailableFolds()
+	lo, hi := 0, len(ranges)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if ranges[mid].StartLine < line {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo < len(ranges) && ranges[lo].StartLine == line
 }
 
 // FoldedRanges returns a copy of currently collapsed fold ranges.
@@ -685,13 +729,16 @@ func (st *State) StickyHeaders(topLine, maxHeaders int) []int {
 	if maxHeaders <= 0 || topLine <= 0 {
 		return nil
 	}
-	avail := st.AvailableFoldRanges()
+	avail := st.cachedAvailableFolds()
 	var out []int
 	for _, r := range avail {
+		if r.StartLine >= topLine {
+			break
+		}
 		if r.Kind != syntax.FoldRegion {
 			continue
 		}
-		if r.StartLine < topLine && r.EndLine >= topLine {
+		if r.EndLine >= topLine {
 			// Skip lines that are empty or closing braces.
 			if strings.TrimSpace(st.Buffer.Line(r.StartLine)) == "" {
 				continue

@@ -60,14 +60,19 @@ type State struct {
 	rev            uint64
 
 	// Fold state (sorted, non-overlapping collapsed ranges).
-	folds        []syntax.FoldRange
-	manualFolds  []syntax.FoldRange
-	hiddenRanges []LineRange // hidden ranges (e.g., collapsed diff context)
-	inlays       []Inlay
-	replacements []Replacement
-	blocks       []Block
-	display      *DisplayMap
-	displayDirty bool
+	folds           []syntax.FoldRange
+	manualFolds     []syntax.FoldRange
+	availFolds      []syntax.FoldRange
+	availFoldsVer   uint64
+	availFoldsLang  *syntax.Language
+	availFoldsTab   int
+	availFoldsValid bool
+	hiddenRanges    []LineRange // hidden ranges (e.g., collapsed diff context)
+	inlays          []Inlay
+	replacements    []Replacement
+	blocks          []Block
+	display         *DisplayMap
+	displayDirty    bool
 
 	// Annotations & decorations (semantic, styleless).
 	Diagnostics     []Diagnostic

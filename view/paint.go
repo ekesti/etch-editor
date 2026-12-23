@@ -327,18 +327,6 @@ func (ctrl *editorCtrl) paintChromeOverlay(cv *ui.Canvas, rect geom.RectF) {
 		first, last := dm.VisibleRows(sy, sy+rh)
 		primaryLine := snap.ByteToPos(ctrl.st.PrimarySelection().Head).Line
 
-		// Map foldable starts for quick chevron lookup.
-		var foldStarts map[int]bool
-		if !ctrl.st.Options.NoFolding {
-			avail := ctrl.st.AvailableFoldRanges()
-			if len(avail) > 0 {
-				foldStarts = make(map[int]bool, len(avail))
-				for _, fr := range avail {
-					foldStarts[fr.StartLine] = true
-				}
-			}
-		}
-
 		// Index gutter marks by line for O(1) lookup.
 		var markByLine map[int][]model.GutterMark
 		if len(ctrl.st.GutterMarks) > 0 {
@@ -408,7 +396,7 @@ func (ctrl *editorCtrl) paintChromeOverlay(cv *ui.Canvas, rect geom.RectF) {
 			}
 
 			// Fold chevron.
-			if !ctrl.st.Options.NoFolding && (foldStarts[lineIdx] || row.FoldedEnd > lineIdx) {
+			if !ctrl.st.Options.NoFolding && (row.FoldedEnd > lineIdx || ctrl.st.HasFoldableAt(lineIdx)) {
 				cx := rx + ctrl.gutterW - 9
 				cy := rowY + row.Height*0.5
 				col := ctrl.theme.GutterFg
