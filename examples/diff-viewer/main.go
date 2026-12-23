@@ -67,12 +67,23 @@ func main() {
 		},
 	})
 
+	var dc view.DiffController
 	rootView := ui.New(func(c *ui.Ctx) {
 		mode := ui.UseState(c, diff.ModeSplit)
 		ui.Col(c).Fill().Body(func() {
 			ui.Row(c).PadXY(12, 8).Gap(8).Cross(ui.AlignCenter).Body(func() {
 				added, deleted := ds.Stats()
 				ui.Text(c, fmt.Sprintf("server/config.go  +%d -%d", added, deleted))
+				ui.Box(c).PadXY(8, 4).Radius(4).Bg(ui.RGBA(0.5, 0.5, 0.5, 0.16)).OnClick(func(*ui.InputEvent) {
+					dc.PrevHunk()
+				}).Body(func() {
+					ui.Text(c, "Prev Hunk")
+				})
+				ui.Box(c).PadXY(8, 4).Radius(4).Bg(ui.RGBA(0.5, 0.5, 0.5, 0.16)).OnClick(func(*ui.InputEvent) {
+					dc.NextHunk()
+				}).Body(func() {
+					ui.Text(c, "Next Hunk")
+				})
 				ui.Box(c).PadXY(8, 4).Radius(4).Bg(ui.RGBA(0.5, 0.5, 0.5, 0.16)).OnClick(func(*ui.InputEvent) {
 					next := diff.ModeUnified
 					if mode.Peek() == diff.ModeUnified {
@@ -90,7 +101,9 @@ func main() {
 			})
 
 			view.DiffView(c, ds, view.DiffViewOpts{
-				ShowHunkActions: true,
+				Controller:       &dc,
+				ShowHunkActions:  true,
+				ShowGutterButton: true,
 				RenderBlock: func(c *ui.Ctx, b diff.ReviewBlock) {
 					ui.Box(c).Fill().PadXY(12, 8).Bg(ui.RGBA(0.38, 0.69, 0.94, 0.14)).Body(func() {
 						ui.Text(c, fmt.Sprint(b.Data))

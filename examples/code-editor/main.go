@@ -54,28 +54,34 @@ func main() {
 
 	st := model.NewState(curBuf)
 	st.SetLanguage(syntax.Named("go"))
+	st.Options.WrapGuides = []int{80}
+	st.Options.Whitespace = model.WhitespaceSelection
 	st.GutterMarks = gutterDiff.GutterMarks()
 	st.SetInlays([]model.Inlay{
 		{Offset: len("package main\n\nimport \"fmt\"\n\nconst accent"), Text: ": string"},
 	})
+	st.SetReplacements([]model.Replacement{
+		{Start: len("package main\n\nimport \"fmt\"\n\nconst accent = \""), End: len("package main\n\nimport \"fmt\"\n\nconst accent = \""), Width: 14, Key: "accent-swatch"},
+	})
 	st.TrailingTexts = []model.TrailingText{
 		{Line: 7, Text: "you · just now", Role: model.RoleMuted},
 	}
-	st.Diagnostics = []model.Diagnostic{
-		{Start: 0, End: 0},
-	}
-	st.Diagnostics = nil
 	curBuf.OnEdit(func(buffer.EditEvent) {
 		st.GutterMarks = gutterDiff.GutterMarks()
 	})
 
+	var edCtrl view.EditorController
 	rootView := ui.New(func(c *ui.Ctx) {
 		ui.Col(c).Fill().Body(func() {
 			view.Editor(c, st, view.EditorOpts{
+				Controller:      &edCtrl,
 				ShowMinimap:     true,
 				StickyHeaders:   3,
 				CaretGlide:      true,
 				DefaultOverlays: true,
+				RenderReplacement: func(c *ui.Ctx, _ model.Replacement) {
+					ui.Box(c).Size(ui.Px(12), ui.Px(12)).Radius(3).Bg(ui.Hex(0x61AFEF))
+				},
 				RenderBlock: func(c *ui.Ctx, b model.Block) {
 					ui.Box(c).Fill().PadXY(10, 4).Bg(ui.RGBA(0.2, 0.4, 0.8, 0.14)).Body(func() {
 						ui.Text(c, fmt.Sprint(b.Data))

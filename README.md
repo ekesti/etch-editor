@@ -1,23 +1,23 @@
 # ekesti.dev/etch-editor
 
-A full-featured, strictly layered, **headless/styleless-first** code editor and diff viewer for [Etch](https://ekesti.dev/etch).
+A full-featured, strictly layered, **headless/styleless-first** code editor and diff viewer for [Etch](https://ekesti.dev/etch), designed to meet IDE and code-review requirements (such as `See`) with clean separation between core text/diff logic and GPU UI rendering.
 
 ## Architecture (Strict Bottom-Up Import DAG)
 
-Enforced continuously by `TestLayerImportDAG` in [imports_test.go](imports_test.go):
+Unlike monolithic single-package editor toolkits, `etch-editor` enforces a strict 5-layer DAG via `TestLayerImportDAG` in [imports_test.go](imports_test.go) — every headless layer (`buffer`, `syntax`, `model`, `diff`) has zero UI/Etch imports and can be tested, embedded in CLI/LSP workers, or paired with custom frontends independently:
 
 | Layer | Package | Imports | Responsibilities |
 | :--- | :--- | :--- | :--- |
-| **L0** | `buffer` | stdlib only | Persistent CoW B-Tree rope, lock-free `O(1)` immutable `Snapshot`s, `O(log N)` byte/rune/UTF-16/line coords, mixed `LF`/`CRLF`/`CR` preservation, coalescing/named Undo/Redo, `EditRemote` undo rebasing, `ChangesSince`, `DetectIndent`. |
-| **L1** | `syntax` | `buffer` | Pluggable `Language`, `Tokenizer`, incremental `LineHighlighter` (early state convergence), `MatchBracket`, `IndentFolder`, `BraceFolder`, `BraceIndenter`, built-in Go/JS/TS/Python/JSON/Markdown/Plain languages. |
-| **L2** | `model` | `buffer`, `syntax` | Headless `State` (shared-buffer multi-view sync), multi-cursor selections & editing commands, `InputEvent` + `OnInput` modal Vim hook, `Keymap`, `DisplayMap` (folds, soft wrap, inlays, replacements, inter-line blocks, sticky headers), `FindState`, `SnippetSession`, semantic styleless annotations, `CompletionState`, `HoverState`, `GoToLineState`. |
-| **L2** | `diff` | `buffer`, `syntax`, `model` | Pure Myers `O(ND)` line diff (`IgnoreWhitespace`), word-level `DiffWords`, unified `ParseUnifiedDiff`, `GutterDiff` (git gutter marks), headless `DiffState` (split & unified alignment, collapsible context separators, live re-diff, hunk Revert/Accept, inter-line review blocks). |
-| **L3** | `view` | `buffer`, `syntax`, `model`, `diff`, public `ekesti.dev/etch/*` | GPU-canvas `Editor` & `DiffView` with bounded per-line `gfx/text` shaping LRU, L1 `ScrollState`, L1 `CurveStep` caret blink & `ui.Spring` caret glide (0 L2 parent rebuilds), UTF-16 `TextInputClient` IME, virtual `AccessProvider` line boxes, mounted interactive `Block`/`Replacement` widgets, minimap, sticky headers, and headless `*Parts` render callbacks. |
+| **L0** | `buffer` | stdlib only | Persistent CoW B-Tree rope, lock-free `O(1)` immutable `Snapshot`s, `O(log N)` byte/rune/UTF-16/line coords, mixed `LF`/`CRLF`/`CR` preservation, coalescing & named Undo/Redo, undo-to-saved dirty tracking (`IsDirty`/`Modified`), `EditRemote` undo rebasing, `ChangesSince`, `DetectIndent`. |
+| **L1** | `syntax` | `buffer` | Pluggable `Language`, `Tokenizer`, `HighlighterFunc`, incremental `LineHighlighter` (early state convergence), LSP `SemanticToken` + `MergeTokens` overlay, `MatchBracket`, `IndentFolder`, `BraceFolder`, `BraceIndenter`, `SyntaxSelector`/`BracketSelector`, `ForPath`/`ForText` (shebangs), and built-in Go/JS/TS/Python/JSON/Markdown/Rust/CSS/Shell/YAML/C/Plain definitions. |
+| **L2** | `model` | `buffer`, `syntax` | Headless `State` (shared-buffer multi-view sync), multi-cursor selections & editing commands, `CursorShape` (`Bar`/`Block`/`Underline`) + `NoInputMethod` for Vim modal engines, `WhitespaceMode` (`Selection`/`Trailing`/`All`), `WrapGuides`, `SetSemanticTokens`, `CmdSelectLarger`/`CmdSelectSmaller` stack, `CommandNamed` registry, `InputEvent` + `OnInput` hook, `DisplayMap` (cached sorted folds, soft wrap, inlays, replacements, inter-line blocks, sticky headers), `FindState`, `SnippetSession`, semantic annotations, `CompletionState`, `HoverState`, `GoToLineState`. |
+| **L2** | `diff` | `buffer`, `syntax`, `model` | Myers `O(ND)` line diff (`IgnoreWhitespace`), `InlineMode` (`Word`/`Char`/`None`), `ParseUnifiedDiff`, `FormatUnifiedDiff` & `FormatSingleHunkPatch` (`git apply` compatible), `GutterDiff` (git gutter bars/wedges), headless `DiffState` (split & unified alignment, collapsible context separators, live re-diff, hunk Revert/Accept, `LineRange` selection, `Flag`s, `ScrollMarks`, inter-line `ReviewBlock`s). |
+| **L3** | `view` | `buffer`, `syntax`, `model`, `diff`, public `ekesti.dev/etch/*` | GPU-canvas `Editor` & `DiffView`, `EditorController` & `DiffController`, bounded 512-entry per-line `gfx/text` shaping LRU, L1 `ScrollState`, L1 `CurveStep` caret blink & `ui.Spring` caret glide (0 L2 parent rebuilds), UTF-16 `TextInputClient` IME, virtual `AccessProvider` line boxes, shift-accurate inline `Replacement`s & mounted `Block`s, minimap, sticky headers, overview scroll marks, multi-line diff gutter range selection, and headless `*Parts` callbacks. |
 
 ## Performance & Etch Best Practices
 
-- **Zero L2 parent rebuilds on scroll, caret blink, or caret glide:** `Editor` and `DiffView` drive scrolling through L1 `ui.ScrollState` + `Canvas.Draw` (`Ref.RequestDraw`), caret blink through L1 `ui.Tween(CurveStep)`, and optional caret glide through L1 `ui.Spring`.
-- **O(visible lines) shaping & rendering:** Only rows intersecting the active viewport are tokenized, shaped (via a bounded 512-entry LRU cache), and painted via `Canvas.DrawTextColored`.
+- **Zero L2 parent rebuilds on scroll, caret blink, or caret glide:** `Editor` and `DiffView` drive scrolling via L1 `ui.ScrollState` + `Canvas.Draw` (`Ref.RequestDraw`), caret blink via L1 `ui.Tween(CurveStep)`, and optional caret glide via L1 `ui.Spring`.
+- **O(visible lines) rendering & O(log F) fold chevrons:** Only visible viewport rows are tokenized, shaped, and painted (`Canvas.DrawTextColored`), keeping 100,000-line scroll frames under `0.4 ms/op`.
 - **Pure Go (`CGO_ENABLED=0`) & zero internal imports:** Verified across macOS, Linux, and Windows builds, with `-race` and `uitest.AssertNoDevWarnings` gates.
 
 ## Verification
