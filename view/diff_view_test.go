@@ -143,3 +143,83 @@ func TestDiffViewPatchAndReviewBlocks(t *testing.T) {
 	}
 	tv.AssertNoDevWarnings(t)
 }
+
+func TestDiffViewControllerOverviewMarksAndGutterRangeSelect(t *testing.T) {
+	t.Parallel()
+
+	var oldLines, newLines []string
+	for i := 0; i < 60; i++ {
+		s := fmt.Sprintf("func longLineNumber_%02d(arg string) string { return arg + %q }", i, strings.Repeat("x", 60))
+		oldLines = append(oldLines, s)
+		if i == 5 || i == 45 {
+			newLines = append(newLines, s+" // updated")
+		} else {
+			newLines = append(newLines, s)
+		}
+	}
+	ds := diff.New(buffer.New(strings.Join(oldLines, "\n")+"\n"), buffer.New(strings.Join(newLines, "\n")+"\n"), syntax.Named("go"))
+	ds.SetExpandUnchanged(true)
+	ds.SetFlags([]diff.Flag{{Side: diff.SideNew, Line: 5, Label: "needs review"}})
+
+	var dc view.DiffController
+	var gotRange diff.LineRange
+	rangeSelected := false
+
+	tv, err := uitest.NewTestRoot(func(c *ui.Ctx) {
+		ui.Box(c).Fill().Body(func() {
+			view.DiffView(c, ds, view.DiffViewOpts{
+				TestID:           "diff-ctrl-view",
+				Controller:       &dc,
+				ShowGutterButton: true,
+				OnSelectRange: func(r diff.LineRange) {
+					gotRange = r
+					rangeSelected = true
+				},
+			}).Fill()
+		})
+	}, uitest.TestRootOpts{
+		Width:   900,
+		Height:  320,
+		Backend: uitest.BackendSoftware,
+	})
+	if err != nil {
+		t.Fatalf("NewTestRoot: %v", err)
+	}
+	defer tv.Close()
+
+	tv.StepFrame(16 * time.Millisecond)
+
+	// Navigate to hunk 1 and hunk 2 via DiffController.
+	if !dc.NextHunk() {
+		t.Fatal("NextHunk 1 failed")
+	}
+	tv.StepFrame(16 * time.Millisecond)
+	y1 := dc.ScrollY()
+	if !dc.NextHunk() {
+		t.Fatal("NextHunk 2 failed")
+	}
+	tv.StepFrame(16 * time.Millisecond)
+	if dc.ScrollY() <= y1 {
+		t.Fatalf("expected second hunk further down: y1=%.1f y2=%.1f", y1, dc.ScrollY())
+	}
+	if !dc.PrevHunk() {
+		t.Fatal("PrevHunk failed")
+	}
+	tv.StepFrame(16 * time.Millisecond)
+
+	// Drag across left-pane gutter lines to select a multi-line review range!
+	dc.SetScrollY(0)
+	tv.StepFrame(16 * time.Millisecond)
+	tv.Drag(20, 10, 20, 70)
+	tv.StepFrame(16 * time.Millisecond)
+
+	if !rangeSelected {
+		t.Fatal("expected gutter drag to select a DiffLineRange")
+	}
+	if gotRange.Side != diff.SideOld || gotRange.End <= gotRange.Start {
+		t.Fatalf("unexpected selected range = %+v", gotRange)
+	}
+	// Verify mounted '+' gutter button is present!
+	_ = tv.MustFindByTestID(t, "diff-gutter-add")
+	tv.AssertNoDevWarnings(t)
+}

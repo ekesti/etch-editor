@@ -18,9 +18,105 @@ const (
 	diffSepHeight = float32(28)
 	diffSashHitW  = float32(6)
 	diffSignColW  = float32(18)
+	diffOverviewW = float32(10)
 	diffMinSplit  = float32(0.2)
 	diffMaxSplit  = float32(0.8)
 )
+
+// DiffController is a zero-value embeddable handle exposing hunk navigation and
+// viewport scroll queries for a DiffView. Pass via DiffViewOpts{Controller: &dc}.
+type DiffController struct {
+	dc *diffCtrl
+}
+
+func (c *DiffController) bind(dc *diffCtrl) {
+	if c != nil {
+		c.dc = dc
+	}
+}
+
+// VisibleRows returns the [first, last) aligned DiffRow indices in the viewport.
+func (c *DiffController) VisibleRows() (first, last int) {
+	if c == nil || c.dc == nil {
+		return 0, 0
+	}
+	_, sy := c.dc.scrollOffset()
+	return c.dc.visibleRange(sy, sy+max(c.dc.viewportH, c.dc.lineH))
+}
+
+// ScrollY returns the current vertical scroll offset in DIPs.
+func (c *DiffController) ScrollY() float32 {
+	if c == nil || c.dc == nil {
+		return 0
+	}
+	_, sy := c.dc.scrollOffset()
+	return sy
+}
+
+// SetScrollY sets the vertical scroll offset in DIPs.
+func (c *DiffController) SetScrollY(y float32) {
+	if c == nil || c.dc == nil || c.dc.scroll == nil {
+		return
+	}
+	if y < 0 {
+		y = 0
+	}
+	sx, _ := c.dc.scrollOffset()
+	c.dc.scroll.ScrollTo(sx, y)
+	c.dc.canvasRef.RequestDraw()
+}
+
+// ScrollToRow scrolls aligned row index into view near the top.
+func (c *DiffController) ScrollToRow(row int) {
+	if c == nil || c.dc == nil || row < 0 || row >= len(c.dc.layout) {
+		return
+	}
+	c.dc.curHunkRow = row
+	c.SetScrollY(max(c.dc.layout[row].y-c.dc.lineH, 0))
+}
+
+// NextHunk scrolls to the next diff hunk after the current position (wrapping).
+func (c *DiffController) NextHunk() bool {
+	if c == nil || c.dc == nil || c.dc.ds == nil {
+		return false
+	}
+	first, last := c.VisibleRows()
+	anchor := first - 1
+	if c.dc.curHunkRow >= first && c.dc.curHunkRow < last {
+		anchor = c.dc.curHunkRow
+	}
+	target := c.dc.ds.NextHunkRow(anchor)
+	if target < 0 {
+		return false
+	}
+	c.ScrollToRow(target)
+	return true
+}
+
+// PrevHunk scrolls to the previous diff hunk before the current position (wrapping).
+func (c *DiffController) PrevHunk() bool {
+	if c == nil || c.dc == nil || c.dc.ds == nil {
+		return false
+	}
+	first, last := c.VisibleRows()
+	anchor := first
+	if c.dc.curHunkRow >= first && c.dc.curHunkRow < last {
+		anchor = c.dc.curHunkRow
+	}
+	target := c.dc.ds.PrevHunkRow(anchor)
+	if target < 0 {
+		return false
+	}
+	c.ScrollToRow(target)
+	return true
+}
+
+// Refresh notifies the DiffView that its DiffState was mutated externally.
+func (c *DiffController) Refresh() {
+	if c != nil && c.dc != nil {
+		c.dc.notifyChanged()
+	}
+}
 
 // DiffSeparatorParts exposes headless state and actions for RenderSeparator.
 type DiffSeparatorParts struct {
@@ -42,15 +138,20 @@ type DiffHunkActionParts struct {
 
 // DiffViewOpts configures the headless Etch DiffView.
 type DiffViewOpts struct {
-	Theme           Theme
-	Scroll          *ui.ScrollState
-	ShowHunkActions bool
-	TestID          string
+	Theme            Theme
+	Controller       *DiffController
+	Scroll           *ui.ScrollState
+	ShowHunkActions  bool
+	ShowGutterButton bool
+	HideOverview     bool
+	TestID           string
 
-	OnLineClick       func(side diff.DiffSide, line int, mods input.Modifiers)
-	RenderSeparator   func(c *ui.Ctx, p *DiffSeparatorParts)
-	RenderHunkActions func(c *ui.Ctx, p *DiffHunkActionParts)
-	RenderBlock       func(c *ui.Ctx, b diff.ReviewBlock)
+	OnLineClick        func(side diff.DiffSide, line int, mods input.Modifiers)
+	OnSelectRange      func(r diff.LineRange)
+	RenderSeparator    func(c *ui.Ctx, p *DiffSeparatorParts)
+	RenderHunkActions  func(c *ui.Ctx, p *DiffHunkActionParts)
+	RenderGutterButton func(c *ui.Ctx, r diff.LineRange)
+	RenderBlock        func(c *ui.Ctx, b diff.ReviewBlock)
 }
 
 type diffLayoutRow struct {
@@ -82,11 +183,18 @@ type diffCtrl struct {
 	charW     float32
 	lineH     float32
 	gutterW   float32
+	overviewW float32
+	contentW  float32
 	contentH  float32
 	layout    []diffLayoutRow
 
-	sashDrag   bool
-	activeSide diff.DiffSide
+	sashDrag        bool
+	overviewDrag    bool
+	gutterDrag      bool
+	gutterDragSide  diff.DiffSide
+	gutterDragStart int
+	activeSide      diff.DiffSide
+	curHunkRow      int
 
 	tokScratch  []syntax.Token
 	spanScratch []ui.TextColorSpan
@@ -95,11 +203,15 @@ type diffCtrl struct {
 func (dc *diffCtrl) init(ds *diff.DiffState, opts DiffViewOpts, ts *text.System, dark bool) {
 	if dc.cache == nil {
 		dc.cache = newLineShapeCache(defaultShapeCacheCap)
+		dc.curHunkRow = -1
 	}
 	dc.ds = ds
 	dc.opts = opts
 	dc.ts = ts
 	dc.theme = resolveTheme(opts.Theme, dark)
+	if opts.Controller != nil {
+		opts.Controller.bind(dc)
+	}
 	if opts.Scroll != nil {
 		dc.scroll = opts.Scroll
 	} else {
@@ -162,7 +274,45 @@ func (dc *diffCtrl) rebuildLayout() {
 	}
 	digits := max(len(fmt.Sprintf("%d", maxLineNum)), 3)
 	dc.gutterW = float32(digits)*dc.charW + 14
+	if !dc.opts.HideOverview && len(dc.ds.Hunks()) > 0 {
+		dc.overviewW = diffOverviewW
+	} else {
+		dc.overviewW = 0
+	}
 	dc.contentH = max(y+dc.lineH, dc.viewportH)
+
+	// Estimate horizontal content width from visible rows so horizontal scroll
+	// works smoothly on long lines without scanning the entire file.
+	availW := max(dc.viewportW-dc.overviewW, 200)
+	maxLineW := float32(0)
+	_, sy := dc.scrollOffset()
+	v0, v1 := dc.visibleRange(sy, sy+max(dc.viewportH, dc.lineH*30))
+	oldSnap := dc.ds.Old.Snapshot()
+	newSnap := dc.ds.New.Snapshot()
+	for i := v0; i < v1; i++ {
+		r := rows[i]
+		if r.OldLine >= 0 && r.OldLine < oldSnap.LineCount() {
+			s := oldSnap.Line(r.OldLine)
+			if w := dc.cache.xForByteCol(dc.ts, s, len(s), dc.theme.Font); w > maxLineW {
+				maxLineW = w
+			}
+		}
+		if r.NewLine >= 0 && r.NewLine < newSnap.LineCount() {
+			s := newSnap.Line(r.NewLine)
+			if w := dc.cache.xForByteCol(dc.ts, s, len(s), dc.theme.Font); w > maxLineW {
+				maxLineW = w
+			}
+		}
+	}
+	if dc.ds.Mode == diff.ModeSplit {
+		halfCode := max(availW*dc.splitRatio()-dc.gutterW-diffSignColW, 40)
+		extra := max(maxLineW+codePadLeft*4-halfCode, 0)
+		dc.contentW = max(dc.viewportW, dc.viewportW+extra)
+	} else {
+		uniCode := max(availW-dc.gutterW*2-diffSignColW-codePadLeft, 40)
+		extra := max(maxLineW+codePadLeft*4-uniCode, 0)
+		dc.contentW = max(dc.viewportW, dc.viewportW+extra)
+	}
 	dc.lastDiffVer = dc.ds.Version()
 }
 
@@ -289,7 +439,7 @@ func DiffView(c *ui.Ctx, ds *diff.DiffState, opts ...DiffViewOpts) ui.Node {
 				Inset(ui.Edge{}).
 				Scroll(ui.ScrollOpts{
 					State: dc.scroll,
-					Axes:  ui.ScrollVertical,
+					Axes:  ui.ScrollBoth,
 					OnOffset: func(_, _ float32) {
 						dc.canvasRef.RequestDraw()
 						dc.checkMountedRangeChange()
@@ -297,7 +447,7 @@ func DiffView(c *ui.Ctx, ds *diff.DiffState, opts ...DiffViewOpts) ui.Node {
 				}).
 				Body(func() {
 					ui.Box(c).
-						Size(ui.Px(max(dc.viewportW, 100)), ui.Px(dc.contentH)).
+						Size(ui.Px(max(dc.contentW, 100)), ui.Px(dc.contentH)).
 						Body(func() {
 							dc.renderMountedRows(c)
 						})
@@ -322,9 +472,10 @@ func (dc *diffCtrl) paint(cv *ui.Canvas, rect geom.RectF) {
 	oldSnap := dc.ds.Old.Snapshot()
 	newSnap := dc.ds.New.Snapshot()
 
-	_, sy := dc.scrollOffset()
+	sx, sy := dc.scrollOffset()
 	rx, ry := float32(rect.X), float32(rect.Y)
-	rw, rh := float32(rect.W), float32(rect.H)
+	fullW, rh := float32(rect.W), float32(rect.H)
+	rw := max(fullW-dc.overviewW, 1)
 	first, last := dc.visibleRange(sy, sy+rh)
 
 	numStyle := dc.theme.Font
@@ -350,15 +501,16 @@ func (dc *diffCtrl) paint(cv *ui.Canvas, rect geom.RectF) {
 			}
 
 			// Left (Old) half.
-			dc.paintHalf(cv, rx, rowY, leftW, lr.h, oldSnap, dc.ds.OldEditor, r.OldLine, r.OldLineNum, r.OldSpans, r.Kind, true, numStyle, textOffsetY, numOffsetY)
+			dc.paintHalf(cv, rx, rowY, leftW, lr.h, sx, oldSnap, dc.ds.OldEditor, r.OldLine, r.OldLineNum, r.OldSpans, r.Kind, true, numStyle, textOffsetY, numOffsetY)
 			// Right (New) half.
-			dc.paintHalf(cv, splitX, rowY, rightW, lr.h, newSnap, dc.ds.NewEditor, r.NewLine, r.NewLineNum, r.NewSpans, r.Kind, false, numStyle, textOffsetY, numOffsetY)
+			dc.paintHalf(cv, splitX, rowY, rightW, lr.h, sx, newSnap, dc.ds.NewEditor, r.NewLine, r.NewLineNum, r.NewSpans, r.Kind, false, numStyle, textOffsetY, numOffsetY)
 		}
 
 		// Vertical gutter & split sash dividers.
 		cv.Line([2]float32{rx + dc.gutterW - 0.5, ry}, [2]float32{rx + dc.gutterW - 0.5, ry + rh}, 1, dc.theme.GutterBorder)
 		cv.Line([2]float32{splitX + dc.gutterW - 0.5, ry}, [2]float32{splitX + dc.gutterW - 0.5, ry + rh}, 1, dc.theme.GutterBorder)
 		cv.Line([2]float32{splitX, ry}, [2]float32{splitX, ry + rh}, 1, dc.theme.GutterBorder)
+		dc.paintOverviewTrack(cv, rx+rw, ry, dc.overviewW, rh, len(rows))
 		return
 	}
 
@@ -377,6 +529,7 @@ func (dc *diffCtrl) paint(cv *ui.Canvas, rect geom.RectF) {
 		sign := " "
 		snap := newSnap
 		ed := dc.ds.NewEditor
+		side := diff.SideNew
 		lineIdx := r.NewLine
 		spans := r.NewSpans
 		switch r.Kind {
@@ -392,12 +545,17 @@ func (dc *diffCtrl) paint(cv *ui.Canvas, rect geom.RectF) {
 			sign = "-"
 			snap = oldSnap
 			ed = dc.ds.OldEditor
+			side = diff.SideOld
 			lineIdx = r.OldLine
 			spans = r.OldSpans
 		}
 		if !bg.IsZero() {
 			cv.FillRect(geom.RectF{X: float64(rx), Y: float64(rowY), W: float64(rw), H: float64(lr.h)}, bg)
 		}
+		if dc.isLineSelected(side, lineIdx) {
+			cv.FillRect(geom.RectF{X: float64(rx), Y: float64(rowY), W: float64(rw), H: float64(lr.h)}, dc.theme.SelectionBg)
+		}
+		dc.paintFlagIndicator(cv, rx, rowY, lr.h, side, lineIdx)
 		if r.OldLineNum > 0 {
 			s := fmt.Sprintf("%d", r.OldLineNum)
 			if lay := dc.cache.get(dc.ts, s, numStyle); lay != nil {
@@ -420,15 +578,60 @@ func (dc *diffCtrl) paint(cv *ui.Canvas, rect geom.RectF) {
 		if lineIdx >= 0 && lineIdx < snap.LineCount() {
 			codeX := rx + uniGutterW + codePadLeft
 			codeW := max(rw-uniGutterW-codePadLeft, 0)
-			dc.paintCodeLine(cv, codeX, rowY, codeW, lr.h, snap, ed, lineIdx, spans, wordBg, textOffsetY)
+			cv.PushClip(geom.RectF{X: float64(rx + uniGutterW), Y: float64(rowY), W: float64(max(rw-uniGutterW, 0)), H: float64(lr.h)})
+			dc.paintCodeLine(cv, codeX-sx, rowY, codeW+sx, lr.h, snap, ed, lineIdx, spans, wordBg, textOffsetY)
+			cv.PopClip()
 		}
 	}
 	cv.Line([2]float32{rx + uniGutterW - 0.5, ry}, [2]float32{rx + uniGutterW - 0.5, ry + rh}, 1, dc.theme.GutterBorder)
+	dc.paintOverviewTrack(cv, rx+rw, ry, dc.overviewW, rh, len(rows))
+}
+
+func (dc *diffCtrl) paintOverviewTrack(cv *ui.Canvas, x, y, w, h float32, totalRows int) {
+	if w <= 0 || h <= 0 || totalRows <= 0 {
+		return
+	}
+	cv.FillRect(geom.RectF{X: float64(x), Y: float64(y), W: float64(w), H: float64(h)}, dc.theme.MinimapBg)
+	cv.Line([2]float32{x + 0.5, y}, [2]float32{x + 0.5, y + h}, 1, dc.theme.GutterBorder)
+	for _, m := range dc.ds.ScrollMarks() {
+		ty := y + (float32(m.Row)/float32(totalRows))*h
+		cv.FillRect(geom.RectF{
+			X: float64(x + 2),
+			Y: float64(ty),
+			W: float64(max(w-3, 3)),
+			H: 2.5,
+		}, dc.theme.RoleColor(m.Role, 0))
+	}
+}
+
+func (dc *diffCtrl) isLineSelected(side diff.DiffSide, line int) bool {
+	if line < 0 || dc.ds == nil || dc.ds.SelectedRange == nil {
+		return false
+	}
+	sr := dc.ds.SelectedRange.Normalized()
+	return sr.Side == side && line >= sr.Start && line <= sr.End
+}
+
+func (dc *diffCtrl) paintFlagIndicator(cv *ui.Canvas, x, y, h float32, side diff.DiffSide, line int) {
+	if line < 0 || dc.ds == nil {
+		return
+	}
+	for _, fl := range dc.ds.Flags() {
+		if fl.Side == side && fl.Line == line {
+			cv.FillRect(geom.RectF{
+				X: float64(x + 1),
+				Y: float64(y + 1),
+				W: 3,
+				H: float64(max(h-2, 4)),
+			}, dc.theme.RoleColor(fl.Role, fl.RGBA))
+			return
+		}
+	}
 }
 
 func (dc *diffCtrl) paintHalf(
 	cv *ui.Canvas,
-	x, y, w, h float32,
+	x, y, w, h, scrollX float32,
 	snap buffer.Snapshot,
 	ed *model.State,
 	lineIdx, lineNum int,
@@ -450,6 +653,11 @@ func (dc *diffCtrl) paintHalf(
 		return
 	}
 
+	side := diff.SideNew
+	if isOld {
+		side = diff.SideOld
+	}
+
 	var bg, wordBg, signCol ui.Color
 	sign := ""
 	if isOld && (kind == diff.RowDeleted || kind == diff.RowModified) {
@@ -467,6 +675,10 @@ func (dc *diffCtrl) paintHalf(
 	if !bg.IsZero() {
 		cv.FillRect(geom.RectF{X: float64(x), Y: float64(y), W: float64(w), H: float64(h)}, bg)
 	}
+	if dc.isLineSelected(side, lineIdx) {
+		cv.FillRect(geom.RectF{X: float64(x), Y: float64(y), W: float64(w), H: float64(h)}, dc.theme.SelectionBg)
+	}
+	dc.paintFlagIndicator(cv, x, y, h, side, lineIdx)
 	if lineNum > 0 {
 		s := fmt.Sprintf("%d", lineNum)
 		if lay := dc.cache.get(dc.ts, s, numStyle); lay != nil {
@@ -480,9 +692,11 @@ func (dc *diffCtrl) paintHalf(
 		}
 	}
 	if lineIdx >= 0 && lineIdx < snap.LineCount() {
-		codeX := x + dc.gutterW + diffSignColW
-		codeW := max(w-dc.gutterW-diffSignColW, 0)
-		dc.paintCodeLine(cv, codeX, y, codeW, h, snap, ed, lineIdx, spans, wordBg, textOffsetY)
+		codeClipX := x + dc.gutterW + diffSignColW
+		codeClipW := max(w-dc.gutterW-diffSignColW, 0)
+		cv.PushClip(geom.RectF{X: float64(codeClipX), Y: float64(y), W: float64(codeClipW), H: float64(h)})
+		dc.paintCodeLine(cv, codeClipX-scrollX, y, codeClipW+scrollX, h, snap, ed, lineIdx, spans, wordBg, textOffsetY)
+		cv.PopClip()
 	}
 }
 
@@ -681,6 +895,58 @@ func (dc *diffCtrl) renderMountedRows(c *ui.Ctx) {
 				})
 		})
 	}
+	// Optional mounted gutter '+' review button anchored to the active SelectedRange.
+	if dc.ds.SelectedRange != nil && (dc.opts.ShowGutterButton || dc.opts.RenderGutterButton != nil) {
+		sr := dc.ds.SelectedRange.Normalized()
+		for i := first; i < last; i++ {
+			r := rows[i]
+			match := (sr.Side == diff.SideOld && r.OldLine == sr.End) || (sr.Side == diff.SideNew && r.NewLine == sr.End)
+			if !match {
+				continue
+			}
+			gx := float32(4)
+			if dc.ds.Mode == diff.ModeSplit && sr.Side == diff.SideNew {
+				gx = max(dc.viewportW-dc.overviewW, 1)*dc.splitRatio() + 4
+			}
+			ui.Box(c).
+				Absolute().
+				Pos(gx, dc.layout[i].y+1).
+				Size(ui.Px(18), ui.Px(max(dc.lineH-2, 16))).
+				Body(func() {
+					if dc.opts.RenderGutterButton != nil {
+						dc.opts.RenderGutterButton(c, sr)
+					} else {
+						ui.Box(c).
+							TestID("diff-gutter-add").
+							Fill().
+							Radius(4).
+							Bg(dc.theme.Accent).
+							Align(ui.AlignCenter, ui.AlignCenter).
+							OnClick(func(ev *ui.InputEvent) {
+								if dc.opts.OnSelectRange != nil {
+									dc.opts.OnSelectRange(sr)
+								}
+								ev.StopPropagation()
+							}).
+							Body(func() {
+								ui.Text(c, "+").Fg(ui.Hex(0xFFFFFF))
+							})
+					}
+				})
+			break
+		}
+	}
+}
+
+func (dc *diffCtrl) jumpOverview(localY float32) {
+	if dc.scroll == nil || dc.viewportH <= 0 || dc.contentH <= 0 {
+		return
+	}
+	frac := max(min(localY/dc.viewportH, 1), 0)
+	targetY := max(frac*dc.contentH-dc.viewportH*0.5, 0)
+	sx, _ := dc.scrollOffset()
+	dc.scroll.ScrollTo(sx, targetY)
+	dc.canvasRef.RequestDraw()
 }
 
 func (dc *diffCtrl) buildInput() ui.Input {
@@ -690,9 +956,18 @@ func (dc *diffCtrl) buildInput() ui.Input {
 				return
 			}
 			dc.rootRef.Focus()
+			// Overview scrollbar track click/drag.
+			if dc.overviewW > 0 && ev.LocalX >= dc.viewportW-dc.overviewW {
+				dc.overviewDrag = true
+				ev.SetCapture()
+				dc.jumpOverview(ev.LocalY)
+				ev.StopPropagation()
+				return
+			}
 			// Split sash drag detection.
-			if dc.ds.Mode == diff.ModeSplit && dc.viewportW > 0 {
-				splitX := dc.viewportW * dc.splitRatio()
+			rw := max(dc.viewportW-dc.overviewW, 1)
+			if dc.ds.Mode == diff.ModeSplit && rw > 0 {
+				splitX := rw * dc.splitRatio()
 				if math.Abs(float64(ev.LocalX-splitX)) <= float64(diffSashHitW) {
 					dc.sashDrag = true
 					ev.SetCapture()
@@ -710,15 +985,33 @@ func (dc *diffCtrl) buildInput() ui.Input {
 			r := rows[idx]
 			side := diff.SideNew
 			line := r.NewLine
-			if dc.ds.Mode == diff.ModeSplit && ev.LocalX < dc.viewportW*dc.splitRatio() {
-				side = diff.SideOld
-				line = r.OldLine
-			} else if r.Kind == diff.RowDeleted {
-				side = diff.SideOld
-				line = r.OldLine
+			inGutter := false
+			if dc.ds.Mode == diff.ModeSplit {
+				splitX := rw * dc.splitRatio()
+				if ev.LocalX < splitX {
+					side = diff.SideOld
+					line = r.OldLine
+					inGutter = ev.LocalX < dc.gutterW+diffSignColW
+				} else {
+					inGutter = ev.LocalX-splitX < dc.gutterW+diffSignColW
+				}
+			} else {
+				if r.Kind == diff.RowDeleted {
+					side = diff.SideOld
+					line = r.OldLine
+				}
+				inGutter = ev.LocalX < dc.gutterW*2+diffSignColW
 			}
 			dc.activeSide = side
 			if line >= 0 {
+				if inGutter {
+					dc.gutterDrag = true
+					dc.gutterDragSide = side
+					dc.gutterDragStart = line
+					dc.ds.SetSelectedRange(&diff.LineRange{Side: side, Start: line, End: line})
+					dc.notifyChanged()
+					ev.SetCapture()
+				}
 				if side == diff.SideOld && dc.ds.OldEditor != nil {
 					dc.ds.OldEditor.GoTo(buffer.Pos{Line: line, Col: 0})
 				} else if side == diff.SideNew && dc.ds.NewEditor != nil {
@@ -730,8 +1023,14 @@ func (dc *diffCtrl) buildInput() ui.Input {
 			}
 		},
 		OnPointerMove: func(ev *ui.InputEvent) {
+			if dc.overviewDrag {
+				dc.jumpOverview(ev.LocalY)
+				ev.StopPropagation()
+				return
+			}
 			if dc.sashDrag && dc.viewportW > 0 {
-				ratio := ev.LocalX / dc.viewportW
+				rw := max(dc.viewportW-dc.overviewW, 1)
+				ratio := ev.LocalX / rw
 				if ratio < diffMinSplit {
 					ratio = diffMinSplit
 				} else if ratio > diffMaxSplit {
@@ -740,12 +1039,40 @@ func (dc *diffCtrl) buildInput() ui.Input {
 				dc.ds.SplitRatio = ratio
 				dc.canvasRef.RequestDraw()
 				ev.StopPropagation()
+				return
+			}
+			if dc.gutterDrag && dc.ds != nil {
+				_, sy := dc.scrollOffset()
+				idx := dc.rowAtY(ev.LocalY + sy)
+				rows := dc.ds.Rows()
+				if idx >= 0 && idx < len(rows) {
+					r := rows[idx]
+					line := r.NewLine
+					if dc.gutterDragSide == diff.SideOld {
+						line = r.OldLine
+					}
+					if line >= 0 {
+						dc.ds.SetSelectedRange(&diff.LineRange{
+							Side:  dc.gutterDragSide,
+							Start: dc.gutterDragStart,
+							End:   line,
+						})
+						dc.notifyChanged()
+					}
+				}
+				ev.StopPropagation()
 			}
 		},
 		OnPointerUp: func(ev *ui.InputEvent) {
-			if dc.sashDrag {
+			if dc.sashDrag || dc.overviewDrag || dc.gutterDrag {
+				wasGutter := dc.gutterDrag
 				dc.sashDrag = false
+				dc.overviewDrag = false
+				dc.gutterDrag = false
 				ev.ReleaseCapture()
+				if wasGutter && dc.ds != nil && dc.ds.SelectedRange != nil && dc.opts.OnSelectRange != nil {
+					dc.opts.OnSelectRange(dc.ds.SelectedRange.Normalized())
+				}
 				ev.StopPropagation()
 			}
 		},
