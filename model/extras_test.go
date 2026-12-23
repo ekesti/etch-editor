@@ -6,6 +6,7 @@ import (
 	"ekesti.dev/etch-editor/buffer"
 	"ekesti.dev/etch-editor/model"
 	"ekesti.dev/etch-editor/syntax"
+	"ekesti.dev/limn"
 )
 
 func TestModelSemanticTokensOverlayAndStaleness(t *testing.T) {
@@ -17,17 +18,17 @@ func TestModelSemanticTokensOverlayAndStaleness(t *testing.T) {
 
 	ver := buf.Version()
 	st.SetSemanticTokens(ver, map[int][]syntax.SemanticToken{
-		0: {{Start: 5, End: 8, Kind: syntax.TokenType}},
+		0: {{Start: 5, End: 8, Kind: limn.Type}},
 	})
 	toks := st.LineTokens(st.Snapshot(), 0, nil)
 	foundType := false
 	for _, tk := range toks {
-		if tk.End == 8 && tk.Kind == syntax.TokenType {
+		if tk.Start == 5 && tk.End == 8 && tk.Kind == limn.Type {
 			foundType = true
 		}
 	}
 	if !foundType {
-		t.Fatalf("expected semantic TokenType at End=8, got %+v", toks)
+		t.Fatalf("expected semantic limn.Type at [5..8), got %+v", toks)
 	}
 
 	// Editing advances buffer version so stale semantic tokens cleanly fall back.
@@ -35,7 +36,7 @@ func TestModelSemanticTokensOverlayAndStaleness(t *testing.T) {
 	st.Sync()
 	toksAfter := st.LineTokens(st.Snapshot(), 0, nil)
 	for _, tk := range toksAfter {
-		if tk.End == 8 && tk.Kind == syntax.TokenType {
+		if tk.Start == 5 && tk.End == 8 && tk.Kind == limn.Type {
 			t.Fatalf("stale semantic token should not apply after edit: %+v", toksAfter)
 		}
 	}

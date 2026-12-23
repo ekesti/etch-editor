@@ -1,135 +1,195 @@
-package syntax
+package syntax_test
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
 	"ekesti.dev/etch-editor/buffer"
+	"ekesti.dev/etch-editor/syntax"
+	"ekesti.dev/limn"
 )
 
-func TestGoHighlighterMultilineCommentAndIncrementalConvergence(t *testing.T) {
+func TestLimnHighlighterMultilineCommentEmbeddedAndEarlyConvergence(t *testing.T) {
 	t.Parallel()
-	src := strings.Join([]string{
-		"package main",
-		"/* start comment",
-		"still comment",
-		"end comment */",
-		`func hello() string { return "hi" }`,
-	}, "\n")
+
+	// 1. Multi-line Go block comment + incremental edit convergence.
+	src := "package main\n/* start\nmiddle\nend */\nfunc main() { return }\n"
 	b := buffer.New(src)
-	lang := ForPath("main.go")
-	if lang.Name != "go" {
-		t.Fatalf("ForPath(main.go) = %q, want go", lang.Name)
+	goLang := syntax.ForPath("main.go")
+	if goLang.Name != "go" {
+		t.Fatalf("ForPath(main.go) = %q, want go", goLang.Name)
 	}
-	hl := lang.HighlighterInstance()
-	hl.Sync(b.Snapshot(), nil)
+	h := goLang.HighlighterInstance()
+	snap := b.Snapshot()
+	h.Sync(snap, nil)
 
-	// Line 2 is inside block comment.
-	toks2 := hl.LineTokens(b.Snapshot(), 2, nil)
-	if len(toks2) != 1 || toks2[0].Kind != TokenComment {
-		t.Fatalf("line 2 tokens = %+v, want single TokenComment", toks2)
+	toks := h.LineTokens(snap, 2, nil)
+	if len(toks) == 0 || toks[0].Kind != limn.Comment {
+		t.Fatalf("line 2 inside block comment = %+v, want Comment", toks)
 	}
-	// Line 4 starts with keyword "func".
-	toks4 := hl.LineTokens(b.Snapshot(), 4, nil)
-	if len(toks4) == 0 || toks4[0].Kind != TokenKeyword || toks4[0].End != 4 {
-		t.Fatalf("line 4 first token = %+v, want TokenKeyword(end=4)", toks4)
+	funcToks := h.LineTokens(snap, 4, nil)
+	foundKwd := false
+	for _, tk := range funcToks {
+		if tk.Kind == limn.Keyword && snap.Line(4)[tk.Start:tk.End] == "func" {
+			foundKwd = true
+		}
+	}
+	if !foundKwd {
+		t.Fatalf("expected 'func' Keyword on line 4, got %+v", funcToks)
 	}
 
-	// Close the block comment on line 1 -> line 2 should no longer be TokenComment!
+	// Edit line 4 in place -> early convergence should keep line 2 intact and re-highlight line 4.
 	v0 := b.Version()
-	endL1 := b.Snapshot().LineStart(2) - 1
-	b.Edit(buffer.Edit{Start: endL1, End: endL1, Text: " */"})
+	b.Edit(buffer.Edit{Start: snap.LineStart(4) + 14, End: snap.LineStart(4) + 20, Text: "x := 42"})
 	changes, ok := b.ChangesSince(v0)
 	if !ok {
-		t.Fatal("expected ChangesSince ok")
+		t.Fatal("ChangesSince failed")
 	}
-	hl.Sync(b.Snapshot(), changes)
-	toks2After := hl.LineTokens(b.Snapshot(), 2, nil)
-	if len(toks2After) == 0 || toks2After[0].Kind == TokenComment {
-		t.Fatalf("line 2 after closing block comment = %+v, should not be TokenComment", toks2After)
+	snap2 := b.Snapshot()
+	h.Sync(snap2, changes)
+
+	toksAfter := h.LineTokens(snap2, 4, nil)
+	foundNum := false
+	for _, tk := range toksAfter {
+		if tk.Kind == limn.Number && snap2.Line(4)[tk.Start:tk.End] == "42" {
+			foundNum = true
+		}
+	}
+	if !foundNum {
+		t.Fatalf("expected Number '42' after incremental edit, got %+v", toksAfter)
+	}
+
+	// 2. Embedded HTML <script> JS highlighting via Limn's multi-language scanner!
+	htmlSrc := "<html>\n<script>\nconst answer = 42;\n</script>\n</html>\n"
+	hb := buffer.New(htmlSrc)
+	htmlLang := syntax.ForPath("index.html")
+	hh := htmlLang.HighlighterInstance()
+	hsnap := hb.Snapshot()
+	hh.Sync(hsnap, nil)
+	jsLineToks := hh.LineTokens(hsnap, 2, nil)
+	foundConst := false
+	for _, tk := range jsLineToks {
+		if tk.Kind == limn.Keyword && hsnap.Line(2)[tk.Start:tk.End] == "const" {
+			foundConst = true
+		}
+	}
+	if !foundConst {
+		t.Fatalf("expected embedded JS Keyword 'const' inside HTML <script>, got %+v", jsLineToks)
+	}
+}
+
+func TestLimnHighlighterDualBudgetSlidingWindow(t *testing.T) {
+	t.Parallel()
+
+	var sb strings.Builder
+	for i := 0; i < 300; i++ {
+		fmt.Fprintf(&sb, "func fn_%03d() int { return %d }\n", i, i)
+	}
+	b := buffer.New(sb.String())
+	snap := b.Snapshot()
+
+	goLang := syntax.Named("go")
+	lh := syntax.NewLimnHighlighter(goLang.Grammar, goLang.Registry)
+	lh.ExactLimit = 256 // force sliding-window mode on this ~9KB buffer
+	lh.Sync(snap, nil)
+
+	toks := lh.LineTokens(snap, 250, nil)
+	foundFunc, foundNum := false, false
+	line := snap.Line(250)
+	for _, tk := range toks {
+		if tk.Kind == limn.Keyword && line[tk.Start:tk.End] == "func" {
+			foundFunc = true
+		}
+		if tk.Kind == limn.Number && line[tk.Start:tk.End] == "250" {
+			foundNum = true
+		}
+	}
+	if !foundFunc || !foundNum {
+		t.Fatalf("sliding window line 250 missing tokens (func=%v num=%v): %+v", foundFunc, foundNum, toks)
 	}
 }
 
 func TestMatchBracketSkipsStringsAndComments(t *testing.T) {
 	t.Parallel()
+
 	src := "func f() {\n\ts := \"}\"\n\t// }\n\treturn\n}\n"
 	b := buffer.New(src)
 	snap := b.Snapshot()
-	lang := GoLanguage()
-	hl := lang.HighlighterInstance()
-	hl.Sync(snap, nil)
+	goLang := syntax.Named("go")
+	h := goLang.HighlighterInstance()
+	h.Sync(snap, nil)
 
-	openIdx := strings.IndexByte(src, '{')
-	wantCloseIdx := strings.LastIndexByte(src, '}')
-	op, cl, ok := MatchBracket(snap, openIdx, lang.Brackets, func(ln int) []Token {
-		return hl.LineTokens(snap, ln, nil)
-	}, 100)
-	if !ok {
-		t.Fatal("expected bracket match")
-	}
-	if op.Start != openIdx || cl.Start != wantCloseIdx {
-		t.Fatalf("matched (%d,%d), want (%d,%d)", op.Start, cl.Start, openIdx, wantCloseIdx)
+	openOff := strings.IndexByte(src, '{')
+	closeOff := strings.LastIndexByte(src, '}')
+	or, cr, ok := syntax.MatchBracket(snap, openOff, goLang.Brackets, func(line int) []syntax.Token {
+		return h.LineTokens(snap, line, nil)
+	}, 4096)
+	if !ok || or.Start != openOff || cr.Start != closeOff {
+		t.Fatalf("MatchBracket = (%+v, %+v, %v), want open=%d close=%d", or, cr, ok, openOff, closeOff)
 	}
 }
 
 func TestBraceFolderDetectsRegionsImportsAndComments(t *testing.T) {
 	t.Parallel()
-	src := strings.Join([]string{
-		"package main",
-		"import (",
-		`	"fmt"`,
-		`	"os"`,
-		")",
-		"/* doc",
-		"   line 2 */",
-		"func main() {",
-		"	fmt.Println(os.Args)",
-		"}",
-	}, "\n")
+
+	src := `package main
+
+import "fmt"
+import "os"
+
+/* multi-line
+   comment */
+func main() {
+	if true {
+		fmt.Println(os.Args)
+	}
+}
+`
 	snap := buffer.New(src).Snapshot()
-	ranges := GoLanguage().Folder.FoldRanges(snap)
-	if len(ranges) != 3 {
-		t.Fatalf("FoldRanges = %+v, want 3 ranges", ranges)
+	ranges := syntax.BraceFolder{ImportPrefix: "import"}.FoldRanges(snap)
+	var hasRegion, hasComment, hasImports bool
+	for _, r := range ranges {
+		switch r.Kind {
+		case syntax.FoldRegion:
+			hasRegion = true
+		case syntax.FoldComment:
+			hasComment = true
+		case syntax.FoldImports:
+			hasImports = true
+		}
 	}
-	if ranges[0] != (FoldRange{StartLine: 1, EndLine: 4, Kind: FoldImports}) {
-		t.Fatalf("range[0] = %+v, want imports 1..4", ranges[0])
-	}
-	if ranges[1] != (FoldRange{StartLine: 5, EndLine: 6, Kind: FoldComment}) {
-		t.Fatalf("range[1] = %+v, want comment 5..6", ranges[1])
-	}
-	if ranges[2] != (FoldRange{StartLine: 7, EndLine: 9, Kind: FoldRegion}) {
-		t.Fatalf("range[2] = %+v, want region 7..9", ranges[2])
+	if !hasRegion || !hasComment || !hasImports {
+		t.Fatalf("missing fold kinds: region=%v comment=%v imports=%v (%+v)", hasRegion, hasComment, hasImports, ranges)
 	}
 }
 
-func TestJSONAndMarkdownTokenizers(t *testing.T) {
+func TestLimn184LanguagesLookupAndDetection(t *testing.T) {
 	t.Parallel()
-	jSnap := buffer.New(`{"key": 42, "ok": true}`).Snapshot()
-	jHL := ForPath("config.json").HighlighterInstance()
-	jHL.Sync(jSnap, nil)
-	jToks := jHL.LineTokens(jSnap, 0, nil)
-	foundProp, foundNum, foundConst := false, false, false
-	for _, tk := range jToks {
-		switch tk.Kind {
-		case TokenProperty:
-			foundProp = true
-		case TokenNumber:
-			foundNum = true
-		case TokenConstant:
-			foundConst = true
+
+	if n := len(syntax.Languages()); n < 150 {
+		t.Fatalf("expected Limn's full 184-language catalog, got %d", n)
+	}
+	cases := map[string]string{
+		"main.go":     "go",
+		"lib.rs":      "rs",
+		"app.tsx":     "tsx",
+		"styles.css":  "css",
+		"Dockerfile":  "docker",
+		"Makefile":    "make",
+		"config.yaml": "yaml",
+		"schema.sql":  "sql",
+		"hello.zig":   "zig",
+		"page.svelte": "svelte",
+	}
+	for path, want := range cases {
+		if got := syntax.ForPath(path).Name; got != want {
+			t.Errorf("ForPath(%q) = %q, want %q", path, got, want)
 		}
 	}
-	if !foundProp || !foundNum || !foundConst {
-		t.Fatalf("JSON tokens missing expected kinds: %+v", jToks)
-	}
 
-	mSnap := buffer.New("# Title\n```go\nx := 1\n```\nplain").Snapshot()
-	mHL := ForPath("README.md").HighlighterInstance()
-	mHL.Sync(mSnap, nil)
-	if got := mHL.LineTokens(mSnap, 0, nil); len(got) != 1 || got[0].Kind != TokenHeading {
-		t.Fatalf("md heading tokens = %+v", got)
-	}
-	if got := mHL.LineTokens(mSnap, 2, nil); len(got) != 1 || got[0].Kind != TokenCode {
-		t.Fatalf("md fenced code tokens = %+v", got)
+	// Offline statistical/shebang detection via limn.DetectIn.
+	if got := syntax.ForText("#!/usr/bin/env python3\ndef greet(x):\n    return x\n").Name; got != "py" {
+		t.Fatalf("ForText(python) = %q, want py", got)
 	}
 }

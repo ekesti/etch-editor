@@ -198,16 +198,15 @@ func (ctrl *editorCtrl) paintCodeViewport(cv *ui.Canvas, rect geom.RectF) {
 			ctrl.tokScratch = ctrl.st.LineTokens(snap, lineIdx, ctrl.tokScratch[:0])
 			if segStart > 0 {
 				adj := ctrl.tokScratch[:0]
-				prevEnd := 0
 				for _, t := range ctrl.tokScratch {
-					ts, te := prevEnd, t.End
-					prevEnd = t.End
+					ts, te := int(t.Start), int(t.End)
 					if te <= segStart || ts >= segEnd {
 						continue
 					}
 					adj = append(adj, syntax.Token{
-						End:  min(te-segStart, len(segText)),
-						Kind: t.Kind,
+						Start: uint32(max(ts-segStart, 0)),
+						End:   uint32(min(te-segStart, len(segText))),
+						Kind:  t.Kind,
 					})
 				}
 				ctrl.tokScratch = adj
@@ -582,14 +581,16 @@ func (ctrl *editorCtrl) paintSegTextWithReplacements(cv *ui.Canvas, segByteStart
 		part := segText[pStart:pEnd]
 		if lay := ctrl.cache.get(ctrl.ts, part, ctrl.theme.Font); lay != nil {
 			var sub []syntax.Token
-			prev := 0
 			for _, t := range toks {
-				ts, te := prev, t.End
-				prev = t.End
+				ts, te := int(t.Start), int(t.End)
 				if te <= pStart || ts >= pEnd {
 					continue
 				}
-				sub = append(sub, syntax.Token{End: min(te-pStart, len(part)), Kind: t.Kind})
+				sub = append(sub, syntax.Token{
+					Start: uint32(max(ts-pStart, 0)),
+					End:   uint32(min(te-pStart, len(part))),
+					Kind:  t.Kind,
+				})
 			}
 			ctrl.spanScratch = tokensToColorSpans(part, sub, &ctrl.theme, ctrl.spanScratch[:0])
 			cv.DrawTextColored(x, textY, lay, ctrl.theme.Foreground, ctrl.spanScratch)

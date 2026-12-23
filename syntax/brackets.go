@@ -5,240 +5,260 @@ import (
 	"strings"
 
 	"ekesti.dev/etch-editor/buffer"
+	"ekesti.dev/limn"
 )
 
-// DefaultBrackets returns standard code delimiter pairs.
+// DefaultBrackets returns the standard (), [], {}, "", ”, “ delimiter pairs
+// skipping string literals, comments, and escapes.
 func DefaultBrackets() []BracketPair {
-	notStrComment := []TokenKind{TokenString, TokenComment, TokenRegexp}
+	skip := []TokenKind{limn.String, limn.Comment, limn.Escape}
 	return []BracketPair{
-		{Open: "(", Close: ")", NotIn: notStrComment},
-		{Open: "[", Close: "]", NotIn: notStrComment},
-		{Open: "{", Close: "}", NotIn: notStrComment},
-		{Open: `"`, Close: `"`, NotIn: []TokenKind{TokenString, TokenComment}},
-		{Open: "'", Close: "'", NotIn: []TokenKind{TokenString, TokenComment}},
-		{Open: "`", Close: "`", NotIn: []TokenKind{TokenString, TokenComment}},
+		{Open: "(", Close: ")", NotIn: skip},
+		{Open: "[", Close: "]", NotIn: skip},
+		{Open: "{", Close: "}", NotIn: skip},
+		{Open: `"`, Close: `"`, NotIn: skip},
+		{Open: "'", Close: "'", NotIn: skip},
+		{Open: "`", Close: "`", NotIn: skip},
 	}
 }
 
-// MatchBracket finds the matching bracket pair for a bracket immediately at or
-// before offset. It skips tokens matching BracketPair.NotIn when tokenFn is
-// provided, and caps scanning to maxScanLines lines so huge files stay responsive.
+// MatchBracket searches for the matching bracket for the character at or
+// immediately preceding offset in snap, skipping brackets inside NotIn tokens.
+// maxScanBytes bounds search distance (default 32 KiB if <= 0).
 func MatchBracket(
 	snap buffer.Snapshot,
 	offset int,
 	pairs []BracketPair,
-	tokenFn func(line int) []Token,
-	maxScanLines int,
+	lineTokens func(line int) []Token,
+	maxScanBytes int,
 ) (openRange, closeRange buffer.Range, ok bool) {
-	if snap.Len() == 0 || len(pairs) == 0 {
+	if len(pairs) == 0 || snap.Len() == 0 {
 		return buffer.Range{}, buffer.Range{}, false
 	}
-	if maxScanLines <= 0 {
-		maxScanLines = 4000
+	if maxScanBytes <= 0 {
+		maxScanBytes = 32 * 1024
 	}
-	// Check character at offset first, then offset-1 (standard IDE caret behavior).
-	for _, cand := range []int{offset, offset - 1} {
-		if cand < 0 || cand >= snap.Len() {
-			continue
+
+	tokenCache := map[int][]Token{}
+	tokenAt := func(line, col int) TokenKind {
+		if lineTokens == nil {
+			return limn.Plain
 		}
-		b := snap.ByteAt(cand)
-		for _, p := range pairs {
-			if len(p.Open) != 1 || len(p.Close) != 1 || p.Open == p.Close {
+		toks, cached := tokenCache[line]
+		if !cached {
+			toks = lineTokens(line)
+			tokenCache[line] = toks
+		}
+		for _, t := range toks {
+			if col >= int(t.Start) && col < int(t.End) {
+				return t.Kind
+			}
+		}
+		return limn.Plain
+	}
+
+	matchPairAt := func(posOff int) (BracketPair, bool, bool) {
+		if posOff < 0 || posOff >= snap.Len() {
+			return BracketPair{}, false, false
+		}
+		p := snap.ByteToPos(posOff)
+		tk := tokenAt(p.Line, p.Col)
+		b := snap.ByteAt(posOff)
+		for _, pair := range pairs {
+			if len(pair.Open) != 1 || len(pair.Close) != 1 || pair.Open == pair.Close {
 				continue
 			}
-			if b == p.Open[0] {
-				if isIgnoredAt(snap, cand, p.NotIn, tokenFn) {
-					continue
+			if slices.Contains(pair.NotIn, tk) {
+				continue
+			}
+			if b == pair.Open[0] {
+				return pair, true, true
+			}
+			if b == pair.Close[0] {
+				return pair, false, true
+			}
+		}
+		return BracketPair{}, false, false
+	}
+
+	probeOff := offset
+	pair, isOpen, found := matchPairAt(probeOff)
+	if !found && offset > 0 {
+		probeOff = offset - 1
+		pair, isOpen, found = matchPairAt(probeOff)
+	}
+	if !found {
+		return buffer.Range{}, buffer.Range{}, false
+	}
+
+	openByte := pair.Open[0]
+	closeByte := pair.Close[0]
+
+	if isOpen {
+		depth := 1
+		limit := min(snap.Len(), probeOff+maxScanBytes)
+		p := snap.ByteToPos(probeOff)
+		curLine := p.Line
+		lineStart := snap.LineStart(curLine)
+		lineText := snap.Line(curLine)
+		for off := probeOff + 1; off < limit; off++ {
+			col := off - lineStart
+			if col > len(lineText) {
+				curLine++
+				lineStart = snap.LineStart(curLine)
+				lineText = snap.Line(curLine)
+				col = off - lineStart
+			}
+			if col == len(lineText) {
+				continue // newline byte
+			}
+			b := lineText[col]
+			if b != openByte && b != closeByte {
+				continue
+			}
+			if slices.Contains(pair.NotIn, tokenAt(curLine, col)) {
+				continue
+			}
+			if b == openByte {
+				depth++
+			} else {
+				depth--
+				if depth == 0 {
+					return buffer.Range{Start: probeOff, End: probeOff + 1},
+						buffer.Range{Start: off, End: off + 1}, true
 				}
-				if match, found := scanBracketForward(snap, cand, p, tokenFn, maxScanLines); found {
-					return buffer.Range{Start: cand, End: cand + 1}, buffer.Range{Start: match, End: match + 1}, true
-				}
-			} else if b == p.Close[0] {
-				if isIgnoredAt(snap, cand, p.NotIn, tokenFn) {
-					continue
-				}
-				if match, found := scanBracketBackward(snap, cand, p, tokenFn, maxScanLines); found {
-					return buffer.Range{Start: match, End: match + 1}, buffer.Range{Start: cand, End: cand + 1}, true
-				}
+			}
+		}
+		return buffer.Range{}, buffer.Range{}, false
+	}
+
+	// Scan backward for matching opener.
+	depth := 1
+	limit := max(0, probeOff-maxScanBytes)
+	p := snap.ByteToPos(probeOff)
+	curLine := p.Line
+	lineStart := snap.LineStart(curLine)
+	lineText := snap.Line(curLine)
+	for off := probeOff - 1; off >= limit; off-- {
+		if off < lineStart {
+			curLine--
+			lineStart = snap.LineStart(curLine)
+			lineText = snap.Line(curLine)
+		}
+		col := off - lineStart
+		if col >= len(lineText) {
+			continue
+		}
+		b := lineText[col]
+		if b != openByte && b != closeByte {
+			continue
+		}
+		if slices.Contains(pair.NotIn, tokenAt(curLine, col)) {
+			continue
+		}
+		if b == closeByte {
+			depth++
+		} else {
+			depth--
+			if depth == 0 {
+				return buffer.Range{Start: off, End: off + 1},
+					buffer.Range{Start: probeOff, End: probeOff + 1}, true
 			}
 		}
 	}
 	return buffer.Range{}, buffer.Range{}, false
 }
 
-func tokenKindAtCol(tokens []Token, col int) TokenKind {
-	prev := 0
-	for _, tk := range tokens {
-		if col >= prev && col < tk.End {
-			return tk.Kind
-		}
-		prev = tk.End
-	}
-	return TokenText
-}
-
-func isIgnoredAt(snap buffer.Snapshot, off int, notIn []TokenKind, tokenFn func(line int) []Token) bool {
-	if len(notIn) == 0 || tokenFn == nil {
-		return false
-	}
-	pos := snap.ByteToPos(off)
-	kind := tokenKindAtCol(tokenFn(pos.Line), pos.Col)
-	return slices.Contains(notIn, kind)
-}
-
-func scanBracketForward(snap buffer.Snapshot, startOff int, p BracketPair, tokenFn func(int) []Token, maxLines int) (int, bool) {
-	pos := snap.ByteToPos(startOff)
-	depth := 1
-	endLine := min(snap.LineCount()-1, pos.Line+maxLines)
-	openB, closeB := p.Open[0], p.Close[0]
-	for ln := pos.Line; ln <= endLine; ln++ {
-		lineText := snap.Line(ln)
-		lineStart := snap.LineStart(ln)
-		var toks []Token
-		if tokenFn != nil && len(p.NotIn) > 0 {
-			toks = tokenFn(ln)
-		}
-		c0 := 0
-		if ln == pos.Line {
-			c0 = pos.Col + 1
-		}
-		for col := c0; col < len(lineText); col++ {
-			ch := lineText[col]
-			if ch != openB && ch != closeB {
-				continue
-			}
-			if len(toks) > 0 && slices.Contains(p.NotIn, tokenKindAtCol(toks, col)) {
-				continue
-			}
-			if ch == openB {
-				depth++
-			} else {
-				depth--
-				if depth == 0 {
-					return lineStart + col, true
-				}
-			}
-		}
-	}
-	return 0, false
-}
-
-func scanBracketBackward(snap buffer.Snapshot, startOff int, p BracketPair, tokenFn func(int) []Token, maxLines int) (int, bool) {
-	pos := snap.ByteToPos(startOff)
-	depth := 1
-	startLine := max(0, pos.Line-maxLines)
-	openB, closeB := p.Open[0], p.Close[0]
-	for ln := pos.Line; ln >= startLine; ln-- {
-		lineText := snap.Line(ln)
-		lineStart := snap.LineStart(ln)
-		var toks []Token
-		if tokenFn != nil && len(p.NotIn) > 0 {
-			toks = tokenFn(ln)
-		}
-		c1 := len(lineText) - 1
-		if ln == pos.Line {
-			c1 = pos.Col - 1
-		}
-		for col := c1; col >= 0; col-- {
-			ch := lineText[col]
-			if ch != openB && ch != closeB {
-				continue
-			}
-			if len(toks) > 0 && slices.Contains(p.NotIn, tokenKindAtCol(toks, col)) {
-				continue
-			}
-			if ch == closeB {
-				depth++
-			} else {
-				depth--
-				if depth == 0 {
-					return lineStart + col, true
-				}
-			}
-		}
-	}
-	return 0, false
-}
-
-// IndentFolder computes fold ranges from leading indentation (works for Python,
-// YAML, Markdown, and any indented language).
+// IndentFolder computes fold ranges from indentation levels (works for Python,
+// YAML, Markdown, and any language without explicit braces).
 type IndentFolder struct {
 	TabSize int
 }
 
+// FoldRanges returns collapsible indentation blocks.
 func (f IndentFolder) FoldRanges(snap buffer.Snapshot) []FoldRange {
-	tabSize := f.TabSize
-	if tabSize <= 0 {
-		tabSize = 4
+	tab := f.TabSize
+	if tab <= 0 {
+		tab = 4
 	}
 	lc := snap.LineCount()
-	type entry struct {
-		line   int
-		indent int
+	if lc < 2 {
+		return nil
 	}
-	var stack []entry
-	var out []FoldRange
-	lastNonBlank := -1
-
-	for ln := 0; ln < lc; ln++ {
-		text := snap.Line(ln)
-		trimmed := strings.TrimSpace(text)
-		if trimmed == "" {
-			continue
-		}
-		ind := visualIndent(text, tabSize)
-		for len(stack) > 0 && ind <= stack[len(stack)-1].indent {
-			top := stack[len(stack)-1]
-			stack = stack[:len(stack)-1]
-			if lastNonBlank > top.line {
-				out = append(out, FoldRange{StartLine: top.line, EndLine: lastNonBlank, Kind: FoldRegion})
+	indents := make([]int, lc)
+	blank := make([]bool, lc)
+	for i := 0; i < lc; i++ {
+		line := snap.Line(i)
+		col := 0
+		isBlank := true
+		for j := 0; j < len(line); j++ {
+			switch line[j] {
+			case ' ':
+				col++
+			case '\t':
+				col += tab - (col % tab)
+			default:
+				isBlank = false
+			}
+			if !isBlank {
+				break
 			}
 		}
-		stack = append(stack, entry{line: ln, indent: ind})
-		lastNonBlank = ln
+		indents[i] = col
+		blank[i] = isBlank
 	}
-	for len(stack) > 0 {
-		top := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		if lastNonBlank > top.line {
-			out = append(out, FoldRange{StartLine: top.line, EndLine: lastNonBlank, Kind: FoldRegion})
+
+	var out []FoldRange
+	for i := 0; i < lc-1; i++ {
+		if blank[i] {
+			continue
+		}
+		base := indents[i]
+		lastNonBlank := i
+		foundDeeper := false
+		for j := i + 1; j < lc; j++ {
+			if blank[j] {
+				continue
+			}
+			if indents[j] > base {
+				foundDeeper = true
+				lastNonBlank = j
+			} else {
+				break
+			}
+		}
+		if foundDeeper && lastNonBlank > i {
+			out = append(out, FoldRange{StartLine: i, EndLine: lastNonBlank, Kind: FoldRegion})
 		}
 	}
-	slices.SortFunc(out, func(a, b FoldRange) int {
-		if a.StartLine != b.StartLine {
-			return a.StartLine - b.StartLine
-		}
-		return b.EndLine - a.EndLine
-	})
 	return out
 }
 
-// BraceFolder computes fold ranges for brace/paren-delimited languages (Go, JS,
-// TS, Rust, C, JSON) and classifies import blocks and multi-line comments.
+// BraceFolder computes fold ranges from `{ ... }` blocks, multi-line `/* ... */`
+// comments, and contiguous import blocks (e.g., Go/JS/TS/Rust/C).
 type BraceFolder struct {
-	ImportPrefix string // e.g. "import"
+	ImportPrefix string // e.g., "import" or "use"
 }
 
+// FoldRanges returns brace regions, comment blocks, and import groups.
 func (f BraceFolder) FoldRanges(snap buffer.Snapshot) []FoldRange {
 	lc := snap.LineCount()
-	type openBrace struct {
-		line int
-		ch   byte
-		kind FoldKind
+	if lc < 2 {
+		return nil
 	}
-	var stack []openBrace
 	var out []FoldRange
-
+	var braceStack []int
 	inBlockComment := false
 	commentStart := -1
-	importRunStart := -1
-	importRunEnd := -1
+	importStart := -1
+	importEnd := -1
+	inParenImport := false
 
-	flushImportRun := func() {
-		if importRunStart >= 0 && importRunEnd > importRunStart {
-			out = append(out, FoldRange{StartLine: importRunStart, EndLine: importRunEnd, Kind: FoldImports})
+	flushImport := func() {
+		if importStart >= 0 && importEnd > importStart {
+			out = append(out, FoldRange{StartLine: importStart, EndLine: importEnd, Kind: FoldImports})
 		}
-		importRunStart, importRunEnd = -1, -1
+		importStart, importEnd = -1, -1
 	}
 
 	for ln := 0; ln < lc; ln++ {
@@ -246,24 +266,32 @@ func (f BraceFolder) FoldRanges(snap buffer.Snapshot) []FoldRange {
 		trimmed := strings.TrimSpace(line)
 
 		if f.ImportPrefix != "" && !inBlockComment {
-			if strings.HasPrefix(trimmed, f.ImportPrefix+" ") || strings.HasPrefix(trimmed, f.ImportPrefix+"\t") {
-				if importRunStart < 0 {
-					importRunStart = ln
+			if inParenImport {
+				importEnd = ln
+				if strings.HasPrefix(trimmed, ")") {
+					inParenImport = false
+					flushImport()
 				}
-				importRunEnd = ln
+			} else if strings.HasPrefix(trimmed, f.ImportPrefix+" ") || strings.HasPrefix(trimmed, f.ImportPrefix+"(") || trimmed == f.ImportPrefix {
+				if importStart < 0 {
+					importStart = ln
+				}
+				importEnd = ln
+				if strings.Contains(trimmed, "(") && !strings.Contains(trimmed, ")") {
+					inParenImport = true
+				}
 			} else if trimmed != "" {
-				flushImportRun()
+				flushImport()
 			}
 		}
 
 		inStr := byte(0)
-		esc := false
 		for i := 0; i < len(line); i++ {
 			c := line[i]
 			if inBlockComment {
 				if c == '*' && i+1 < len(line) && line[i+1] == '/' {
 					inBlockComment = false
-					if commentStart >= 0 && ln > commentStart {
+					if ln > commentStart && commentStart >= 0 {
 						out = append(out, FoldRange{StartLine: commentStart, EndLine: ln, Kind: FoldComment})
 					}
 					commentStart = -1
@@ -272,11 +300,11 @@ func (f BraceFolder) FoldRanges(snap buffer.Snapshot) []FoldRange {
 				continue
 			}
 			if inStr != 0 {
-				if esc {
-					esc = false
-				} else if c == '\\' && inStr != '`' {
-					esc = true
-				} else if c == inStr {
+				if c == '\\' && inStr != '`' {
+					i++
+					continue
+				}
+				if c == inStr {
 					inStr = 0
 				}
 				continue
@@ -296,86 +324,55 @@ func (f BraceFolder) FoldRanges(snap buffer.Snapshot) []FoldRange {
 				inStr = c
 				continue
 			}
-			if c == '{' || c == '(' || c == '[' {
-				kind := FoldRegion
-				if c == '(' && f.ImportPrefix != "" && strings.HasPrefix(trimmed, f.ImportPrefix) {
-					kind = FoldImports
-				}
-				stack = append(stack, openBrace{line: ln, ch: c, kind: kind})
-			} else if c == '}' || c == ')' || c == ']' {
-				want := byte('{')
-				if c == ')' {
-					want = '('
-				} else if c == ']' {
-					want = '['
-				}
-				for j := len(stack) - 1; j >= 0; j-- {
-					if stack[j].ch == want {
-						op := stack[j]
-						stack = stack[:j]
-						if ln > op.line {
-							out = append(out, FoldRange{StartLine: op.line, EndLine: ln, Kind: op.kind})
-						}
-						break
-					}
+			if c == '{' {
+				braceStack = append(braceStack, ln)
+			} else if c == '}' && len(braceStack) > 0 {
+				start := braceStack[len(braceStack)-1]
+				braceStack = braceStack[:len(braceStack)-1]
+				if ln > start {
+					out = append(out, FoldRange{StartLine: start, EndLine: ln, Kind: FoldRegion})
 				}
 			}
 		}
 	}
-	flushImportRun()
+	flushImport()
 	slices.SortFunc(out, func(a, b FoldRange) int {
 		if a.StartLine != b.StartLine {
 			return a.StartLine - b.StartLine
 		}
-		return b.EndLine - a.EndLine
+		return a.EndLine - b.EndLine
 	})
 	return out
 }
 
-// BraceIndenter preserves line indentation and adds one indent level after
-// lines ending in '{', '(', '[', or ':'.
+// BraceIndenter preserves leading indentation and adds one indent level after
+// lines ending with '{', '(', '[', or ':'.
 type BraceIndenter struct{}
 
+// IndentForNewline returns the indentation string for the line created after line.
 func (BraceIndenter) IndentForNewline(snap buffer.Snapshot, line int, tabSize int, useTabs bool) string {
 	if line < 0 || line >= snap.LineCount() {
 		return ""
 	}
 	text := snap.Line(line)
-	lead := leadingWhitespace(text)
+	leadEnd := 0
+	for leadEnd < len(text) && (text[leadEnd] == ' ' || text[leadEnd] == '\t') {
+		leadEnd++
+	}
+	base := text[:leadEnd]
 	trimmed := strings.TrimSpace(text)
-	if len(trimmed) > 0 {
-		last := trimmed[len(trimmed)-1]
-		if last == '{' || last == '(' || last == '[' || last == ':' {
-			if useTabs {
-				return lead + "\t"
-			}
-			if tabSize <= 0 {
-				tabSize = 4
-			}
-			return lead + strings.Repeat(" ", tabSize)
+	if len(trimmed) == 0 {
+		return base
+	}
+	last := trimmed[len(trimmed)-1]
+	if last == '{' || last == '(' || last == '[' || last == ':' {
+		if useTabs {
+			return base + "\t"
 		}
-	}
-	return lead
-}
-
-func leadingWhitespace(s string) string {
-	i := 0
-	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
-		i++
-	}
-	return s[:i]
-}
-
-func visualIndent(s string, tabSize int) int {
-	col := 0
-	for i := 0; i < len(s); i++ {
-		if s[i] == ' ' {
-			col++
-		} else if s[i] == '\t' {
-			col += tabSize - (col % tabSize)
-		} else {
-			break
+		if tabSize <= 0 {
+			tabSize = 4
 		}
+		return base + strings.Repeat(" ", tabSize)
 	}
-	return col
+	return base
 }

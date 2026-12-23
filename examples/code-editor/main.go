@@ -11,6 +11,7 @@ import (
 	"ekesti.dev/etch-editor/syntax"
 	"ekesti.dev/etch-editor/view"
 	"ekesti.dev/etch/ui"
+	limntheme "ekesti.dev/limn/theme"
 )
 
 const sampleBase = `package main
@@ -71,9 +72,14 @@ func main() {
 	})
 
 	var edCtrl view.EditorController
+	var theme view.Theme
+	if lt, ok := limntheme.ByName("tokyo-night"); ok {
+		theme = view.ThemeFromLimn(lt)
+	}
 	rootView := ui.New(func(c *ui.Ctx) {
 		ui.Col(c).Fill().Body(func() {
 			view.Editor(c, st, view.EditorOpts{
+				Theme:           theme,
 				Controller:      &edCtrl,
 				ShowMinimap:     true,
 				StickyHeaders:   3,

@@ -5,6 +5,7 @@ import (
 
 	"ekesti.dev/etch-editor/buffer"
 	"ekesti.dev/etch-editor/syntax"
+	"ekesti.dev/limn"
 )
 
 func TestMergeTokensSemanticOverlay(t *testing.T) {
@@ -12,26 +13,26 @@ func TestMergeTokensSemanticOverlay(t *testing.T) {
 
 	// Line: "x := foo(bar)" (len 13)
 	base := []syntax.Token{
-		{End: 1, Kind: syntax.TokenVariable},
-		{End: 5, Kind: syntax.TokenOperator},
-		{End: 8, Kind: syntax.TokenFunction},
-		{End: 9, Kind: syntax.TokenPunctuation},
-		{End: 12, Kind: syntax.TokenVariable},
-		{End: 13, Kind: syntax.TokenPunctuation},
+		{Start: 0, End: 1, Kind: limn.Variable},
+		{Start: 1, End: 5, Kind: limn.Operator},
+		{Start: 5, End: 8, Kind: limn.Func},
+		{Start: 8, End: 9, Kind: limn.Punctuation},
+		{Start: 9, End: 12, Kind: limn.Variable},
+		{Start: 12, End: 13, Kind: limn.Punctuation},
 	}
 	overlay := []syntax.SemanticToken{
-		{Start: 5, End: 8, Kind: syntax.TokenType},      // override "foo" -> Type
-		{Start: 9, End: 12, Kind: syntax.TokenConstant}, // override "bar" -> Constant
+		{Start: 5, End: 8, Kind: limn.Type},      // override "foo" -> Type
+		{Start: 9, End: 12, Kind: limn.Constant}, // override "bar" -> Constant
 	}
 	merged := syntax.MergeTokens(base, overlay, 13, nil)
 
 	want := []syntax.Token{
-		{End: 1, Kind: syntax.TokenVariable},
-		{End: 5, Kind: syntax.TokenOperator},
-		{End: 8, Kind: syntax.TokenType},
-		{End: 9, Kind: syntax.TokenPunctuation},
-		{End: 12, Kind: syntax.TokenConstant},
-		{End: 13, Kind: syntax.TokenPunctuation},
+		{Start: 0, End: 1, Kind: limn.Variable},
+		{Start: 1, End: 5, Kind: limn.Operator},
+		{Start: 5, End: 8, Kind: limn.Type},
+		{Start: 8, End: 9, Kind: limn.Punctuation},
+		{Start: 9, End: 12, Kind: limn.Constant},
+		{Start: 12, End: 13, Kind: limn.Punctuation},
 	}
 	if len(merged) != len(want) {
 		t.Fatalf("merged = %+v, want %+v", merged, want)
@@ -50,7 +51,6 @@ func TestBracketSelectorExpansion(t *testing.T) {
 	snap := buffer.New(src).Snapshot()
 	sel := syntax.BracketSelector{}
 
-	// Start inside "world"
 	caret := buffer.Range{Start: 38, End: 38}
 	r1, ok := sel.Expand(snap, caret)
 	if !ok || snap.Slice(r1.Start, r1.End) != "world" {
@@ -70,28 +70,15 @@ func TestBracketSelectorExpansion(t *testing.T) {
 	}
 }
 
-func TestForTextAndHighlighterFunc(t *testing.T) {
+func TestHighlighterFuncAdapter(t *testing.T) {
 	t.Parallel()
 
-	if l := syntax.ForText("#!/usr/bin/env python3\nprint(1)\n"); l.Name != "python" {
-		t.Fatalf("ForText(python shebang) = %q, want python", l.Name)
-	}
-	if l := syntax.ForText("#!/bin/bash\necho hi\n"); l.Name != "shell" {
-		t.Fatalf("ForText(bash shebang) = %q, want shell", l.Name)
-	}
-	if l := syntax.ForPath("main.rs"); l.Name != "rust" {
-		t.Fatalf("ForPath(main.rs) = %q, want rust", l.Name)
-	}
-	if l := syntax.ForPath("styles.css"); l.Name != "css" {
-		t.Fatalf("ForPath(styles.css) = %q, want css", l.Name)
-	}
-
 	hf := syntax.HighlighterFunc(func(snap buffer.Snapshot, line int, dst []syntax.Token) []syntax.Token {
-		return append(dst, syntax.Token{End: len(snap.Line(line)), Kind: syntax.TokenComment})
+		return append(dst, syntax.Token{Start: 0, End: uint32(len(snap.Line(line))), Kind: limn.Comment})
 	})
 	snap := buffer.New("abc").Snapshot()
 	toks := hf.LineTokens(snap, 0, nil)
-	if len(toks) != 1 || toks[0].Kind != syntax.TokenComment {
+	if len(toks) != 1 || toks[0].Kind != limn.Comment || toks[0].Start != 0 || toks[0].End != 3 {
 		t.Fatalf("HighlighterFunc = %+v", toks)
 	}
 }

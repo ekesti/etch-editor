@@ -12,7 +12,7 @@ func TestMultiCursorEditingNextOccurrenceAndPaste(t *testing.T) {
 	t.Parallel()
 	b := buffer.New("foo = 1\nbar = foo\nbaz = foo")
 	st := NewState(b)
-	st.SetLanguage(syntax.GoLanguage())
+	st.SetLanguage(syntax.Named("go"))
 
 	// Caret on first "foo": CmdSelectNextOccurrence selects "foo", twice more adds both other occurrences.
 	if !st.Run(CmdSelectNextOccurrence) {
@@ -54,7 +54,7 @@ func TestAutoCloseBracketsIndentCommentMoveAndDuplicateLines(t *testing.T) {
 	t.Parallel()
 	b := buffer.New("func f() {\n\ta := 1\n\tb := 2\n}")
 	st := NewState(b)
-	st.SetLanguage(syntax.GoLanguage())
+	st.SetLanguage(syntax.Named("go"))
 
 	// Toggle comment on lines 1..2.
 	s1 := b.Snapshot().PosToByte(buffer.Pos{Line: 1, Col: 0})
@@ -137,7 +137,7 @@ func TestDisplayMapFoldsWrapBlocksHiddenAndStickyHeaders(t *testing.T) {
 	}, "\n")
 	b := buffer.New(src)
 	st := NewState(b)
-	st.SetLanguage(syntax.GoLanguage())
+	st.SetLanguage(syntax.Named("go"))
 
 	// Fold imports (lines 1..4 -> hides 2, 3, 4 = 3 lines removed).
 	if !st.FoldImports() {

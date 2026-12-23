@@ -8,6 +8,7 @@ import (
 	"ekesti.dev/etch-editor/syntax"
 	"ekesti.dev/etch/gfx/text"
 	"ekesti.dev/etch/ui"
+	"ekesti.dev/limn"
 )
 
 const defaultShapeCacheCap = 512
@@ -234,8 +235,8 @@ func runeIndexToByteOffset(s string, runeIdx int) int {
 	return len(s)
 }
 
-// tokensToColorSpans converts contiguous end-offset syntax.Tokens on line into
-// sorted rune-offset ui.TextColorSpans suitable for Canvas.DrawTextColored.
+// tokensToColorSpans converts line-local Limn tokens into sorted rune-offset
+// ui.TextColorSpans suitable for Canvas.DrawTextColored.
 func tokensToColorSpans(line string, toks []syntax.Token, theme *Theme, dst []ui.TextColorSpan) []ui.TextColorSpan {
 	dst = dst[:0]
 	if len(toks) == 0 || line == "" {
@@ -258,15 +259,13 @@ func tokensToColorSpans(line string, toks []syntax.Token, theme *Theme, dst []ui
 		return runePos
 	}
 
-	prevEnd := 0
 	for _, tok := range toks {
-		start := prevEnd
-		end := min(tok.End, len(line))
-		prevEnd = end
-		if end <= start {
+		if tok.Kind == limn.Plain {
 			continue
 		}
-		if tok.Kind == syntax.TokenText {
+		start := max(int(tok.Start), bytePos)
+		end := min(int(tok.End), len(line))
+		if end <= start {
 			continue
 		}
 		rs := advanceTo(start)

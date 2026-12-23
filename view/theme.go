@@ -5,16 +5,20 @@
 package view
 
 import (
+	"strconv"
+	"strings"
+
 	"ekesti.dev/etch-editor/model"
-	"ekesti.dev/etch-editor/syntax"
 	"ekesti.dev/etch/gfx/text"
 	"ekesti.dev/etch/ui"
+	"ekesti.dev/limn"
+	limntheme "ekesti.dev/limn/theme"
 )
 
 // Theme defines visual colors and typography for Editor and DiffView.
 // Any zero ui.Color field falls back to adaptive defaults derived from the
-// active Etch environment (dark/light mode), so callers can override only the
-// tokens or chrome surfaces they care about, or supply a full custom palette.
+// active Etch environment (dark/light mode), or callers can load any of Limn's
+// 25 built-in themes directly via ThemeFromLimn.
 type Theme struct {
 	Font text.Style
 
@@ -66,12 +70,92 @@ type Theme struct {
 	DiffSeparatorBg    ui.Color
 	DiffSeparatorFg    ui.Color
 
-	// Syntax token overrides. Missing or zero entries fall back to default palette.
-	Tokens map[syntax.TokenKind]ui.Color
+	// Syntax token palette indexed directly by limn.TokenKind (zero map lookups).
+	Tokens [limn.KindCount]ui.Color
 }
 
-// DefaultDarkTheme returns a balanced dark editor palette.
+// ThemeFromLimn converts any ekesti.dev/limn/theme.Theme (e.g. TokyoNight,
+// CatppuccinMocha, GithubDark, GithubLight, Dracula, OneDark, Vesper) into a
+// complete Editor/DiffView Theme, inheriting adaptive chrome defaults for dark
+// or light schemes.
+func ThemeFromLimn(lt limntheme.Theme) Theme {
+	base := DefaultDarkTheme()
+	if lt.Scheme == limntheme.SchemeLight {
+		base = DefaultLightTheme()
+	}
+	if c, ok := parseHexColor(lt.Bg); ok {
+		base.Background = c
+		base.GutterBg = c
+		base.StickyBg = c
+		base.MinimapBg = c
+	}
+	if c, ok := parseHexColor(lt.Fg); ok {
+		base.Foreground = c
+		base.GutterActiveFg = c
+	}
+	if c, ok := parseHexColor(lt.Numbers); ok {
+		base.GutterFg = c
+	}
+	for k := limn.TokenKind(0); k < limn.TokenKind(limn.KindCount); k++ {
+		if c, ok := parseHexColor(lt.Tokens[k]); ok {
+			base.Tokens[k] = c
+		}
+	}
+	if !base.Tokens[limn.Func].IsZero() {
+		base.Accent = base.Tokens[limn.Func]
+		base.Caret = base.Tokens[limn.Func]
+		base.Link = base.Tokens[limn.Func]
+	}
+	if !base.Tokens[limn.Error].IsZero() {
+		base.Error = base.Tokens[limn.Error]
+	}
+	return base
+}
+
+func parseHexColor(s string) (ui.Color, bool) {
+	s = strings.TrimSpace(strings.TrimPrefix(s, "#"))
+	if len(s) == 3 {
+		s = string([]byte{s[0], s[0], s[1], s[1], s[2], s[2]})
+	}
+	switch len(s) {
+	case 6:
+		v, err := strconv.ParseUint(s, 16, 32)
+		if err != nil {
+			return ui.Color{}, false
+		}
+		return ui.Hex(uint32(v)), true
+	case 8:
+		v, err := strconv.ParseUint(s, 16, 32)
+		if err != nil {
+			return ui.Color{}, false
+		}
+		return colorFromRGBA32(uint32(v)), true
+	default:
+		return ui.Color{}, false
+	}
+}
+
+// DefaultDarkTheme returns a balanced dark editor palette aligned with Limn's token kinds.
 func DefaultDarkTheme() Theme {
+	var toks [limn.KindCount]ui.Color
+	toks[limn.Plain] = ui.Hex(0xE2E6EF)
+	toks[limn.Keyword] = ui.Hex(0xC678DD)
+	toks[limn.Type] = ui.Hex(0xE5C07B)
+	toks[limn.Constant] = ui.Hex(0xD19A66)
+	toks[limn.Number] = ui.Hex(0xD19A66)
+	toks[limn.String] = ui.Hex(0x98C379)
+	toks[limn.Escape] = ui.Hex(0x56B6C2)
+	toks[limn.Comment] = ui.Hex(0x6B7486)
+	toks[limn.Func] = ui.Hex(0x61AFEF)
+	toks[limn.Variable] = ui.Hex(0xE2E6EF)
+	toks[limn.Property] = ui.Hex(0xE06C75)
+	toks[limn.Operator] = ui.Hex(0x56B6C2)
+	toks[limn.Punctuation] = ui.Hex(0xABB2BF)
+	toks[limn.Section] = ui.Hex(0x61AFEF)
+	toks[limn.Inserted] = ui.Hex(0x98C379)
+	toks[limn.Deleted] = ui.Hex(0xF07178)
+	toks[limn.Error] = ui.Hex(0xF07178)
+
 	return Theme{
 		Font: text.Style{
 			Family:     "monospace",
@@ -122,32 +206,31 @@ func DefaultDarkTheme() Theme {
 		DiffSpacerBg:       ui.RGBA(1, 1, 1, 0.025),
 		DiffSeparatorBg:    ui.Hex(0x1F232B),
 		DiffSeparatorFg:    ui.Hex(0x8B95A7),
-		Tokens: map[syntax.TokenKind]ui.Color{
-			syntax.TokenKeyword:     ui.Hex(0xC678DD),
-			syntax.TokenType:        ui.Hex(0xE5C07B),
-			syntax.TokenFunction:    ui.Hex(0x61AFEF),
-			syntax.TokenVariable:    ui.Hex(0xE2E6EF),
-			syntax.TokenConstant:    ui.Hex(0xD19A66),
-			syntax.TokenString:      ui.Hex(0x98C379),
-			syntax.TokenNumber:      ui.Hex(0xD19A66),
-			syntax.TokenComment:     ui.Hex(0x6B7486),
-			syntax.TokenOperator:    ui.Hex(0x56B6C2),
-			syntax.TokenPunctuation: ui.Hex(0xABB2BF),
-			syntax.TokenProperty:    ui.Hex(0xE06C75),
-			syntax.TokenAttribute:   ui.Hex(0xD19A66),
-			syntax.TokenTag:         ui.Hex(0xE06C75),
-			syntax.TokenEscape:      ui.Hex(0x56B6C2),
-			syntax.TokenRegexp:      ui.Hex(0x98C379),
-			syntax.TokenHeading:     ui.Hex(0x61AFEF),
-			syntax.TokenLink:        ui.Hex(0x56B6C2),
-			syntax.TokenDeleted:     ui.Hex(0xF07178),
-			syntax.TokenInserted:    ui.Hex(0x98C379),
-		},
+		Tokens:             toks,
 	}
 }
 
-// DefaultLightTheme returns a clean light editor palette.
+// DefaultLightTheme returns a clean light editor palette aligned with Limn's token kinds.
 func DefaultLightTheme() Theme {
+	var toks [limn.KindCount]ui.Color
+	toks[limn.Plain] = ui.Hex(0x1F2328)
+	toks[limn.Keyword] = ui.Hex(0xCF222E)
+	toks[limn.Type] = ui.Hex(0x953800)
+	toks[limn.Constant] = ui.Hex(0x0550AE)
+	toks[limn.Number] = ui.Hex(0x0550AE)
+	toks[limn.String] = ui.Hex(0x0A3069)
+	toks[limn.Escape] = ui.Hex(0x0550AE)
+	toks[limn.Comment] = ui.Hex(0x6E7781)
+	toks[limn.Func] = ui.Hex(0x8250DF)
+	toks[limn.Variable] = ui.Hex(0x1F2328)
+	toks[limn.Property] = ui.Hex(0x953800)
+	toks[limn.Operator] = ui.Hex(0x0550AE)
+	toks[limn.Punctuation] = ui.Hex(0x24292F)
+	toks[limn.Section] = ui.Hex(0x0550AE)
+	toks[limn.Inserted] = ui.Hex(0x116329)
+	toks[limn.Deleted] = ui.Hex(0xCF222E)
+	toks[limn.Error] = ui.Hex(0xCF222E)
+
 	return Theme{
 		Font: text.Style{
 			Family:     "monospace",
@@ -198,27 +281,7 @@ func DefaultLightTheme() Theme {
 		DiffSpacerBg:       ui.RGBA(0, 0, 0, 0.03),
 		DiffSeparatorBg:    ui.Hex(0xF0F3F6),
 		DiffSeparatorFg:    ui.Hex(0x57606A),
-		Tokens: map[syntax.TokenKind]ui.Color{
-			syntax.TokenKeyword:     ui.Hex(0xCF222E),
-			syntax.TokenType:        ui.Hex(0x953800),
-			syntax.TokenFunction:    ui.Hex(0x8250DF),
-			syntax.TokenVariable:    ui.Hex(0x1F2328),
-			syntax.TokenConstant:    ui.Hex(0x0550AE),
-			syntax.TokenString:      ui.Hex(0x0A3069),
-			syntax.TokenNumber:      ui.Hex(0x0550AE),
-			syntax.TokenComment:     ui.Hex(0x6E7781),
-			syntax.TokenOperator:    ui.Hex(0x0550AE),
-			syntax.TokenPunctuation: ui.Hex(0x24292F),
-			syntax.TokenProperty:    ui.Hex(0x953800),
-			syntax.TokenAttribute:   ui.Hex(0x0550AE),
-			syntax.TokenTag:         ui.Hex(0x116329),
-			syntax.TokenEscape:      ui.Hex(0x0550AE),
-			syntax.TokenRegexp:      ui.Hex(0x0A3069),
-			syntax.TokenHeading:     ui.Hex(0x0550AE),
-			syntax.TokenLink:        ui.Hex(0x0969DA),
-			syntax.TokenDeleted:     ui.Hex(0xCF222E),
-			syntax.TokenInserted:    ui.Hex(0x116329),
-		},
+		Tokens:             toks,
 	}
 }
 
@@ -302,25 +365,18 @@ func resolveTheme(override Theme, dark bool) Theme {
 	pick(&base.DiffSeparatorBg, override.DiffSeparatorBg)
 	pick(&base.DiffSeparatorFg, override.DiffSeparatorFg)
 
-	if len(override.Tokens) > 0 {
-		merged := make(map[syntax.TokenKind]ui.Color, len(base.Tokens)+len(override.Tokens))
-		for k, v := range base.Tokens {
-			merged[k] = v
+	for i := range base.Tokens {
+		if !override.Tokens[i].IsZero() {
+			base.Tokens[i] = override.Tokens[i]
 		}
-		for k, v := range override.Tokens {
-			if !v.IsZero() {
-				merged[k] = v
-			}
-		}
-		base.Tokens = merged
 	}
 	return base
 }
 
-// TokenColor returns the resolved color for a syntax token kind.
-func (t *Theme) TokenColor(kind syntax.TokenKind) ui.Color {
-	if c, ok := t.Tokens[kind]; ok && !c.IsZero() {
-		return c
+// TokenColor returns the resolved color for a Limn TokenKind in O(1) with zero map lookups.
+func (t *Theme) TokenColor(kind limn.TokenKind) ui.Color {
+	if int(kind) < len(t.Tokens) && !t.Tokens[kind].IsZero() {
+		return t.Tokens[kind]
 	}
 	return t.Foreground
 }

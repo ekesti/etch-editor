@@ -13,6 +13,8 @@ import (
 	"ekesti.dev/etch/sys/input"
 	"ekesti.dev/etch/ui"
 	"ekesti.dev/etch/ui/uitest"
+	"ekesti.dev/limn"
+	limntheme "ekesti.dev/limn/theme"
 )
 
 func TestEditorTypingSelectionAndNoDevWarnings(t *testing.T) {
@@ -417,4 +419,18 @@ func TestEditorControllerCursorShapesReplacementShiftAndContextMenu(t *testing.T
 	edCtrl.Refresh()
 	tv.StepFrame(16 * time.Millisecond)
 	tv.AssertNoDevWarnings(t)
+}
+
+func TestThemeFromLimnPalette(t *testing.T) {
+	t.Parallel()
+
+	lt, ok := limntheme.ByName("tokyo-night")
+	if !ok {
+		t.Fatal("limn tokyo-night theme not found")
+	}
+	th := view.ThemeFromLimn(lt)
+	if th.Background.IsZero() || th.TokenColor(limn.Keyword).IsZero() || th.TokenColor(limn.String).IsZero() {
+		t.Fatalf("ThemeFromLimn produced zero colors: bg=%+v kwd=%+v str=%+v",
+			th.Background, th.TokenColor(limn.Keyword), th.TokenColor(limn.String))
+	}
 }

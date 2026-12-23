@@ -2,7 +2,10 @@ module ekesti.dev/etch-editor
 
 go 1.27.3
 
-require ekesti.dev/etch v1.0.0-alpha.5.0.20261223105728-0ae4d718b3e3
+require (
+	ekesti.dev/etch v1.0.0-alpha.5.0.20261223105728-0ae4d718b3e3
+	ekesti.dev/limn v0.10.2
+)
 
 require (
 	ekesti.dev/c0 v0.0.0-20261221142625-4389fdeed2f3 // indirect
