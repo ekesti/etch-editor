@@ -14,6 +14,11 @@ func init() {
 	Register(TSLanguage())
 	Register(PythonLanguage())
 	Register(MarkdownLanguage())
+	Register(RustLanguage())
+	Register(CSSLanguage())
+	Register(ShellLanguage())
+	Register(YAMLLanguage())
+	Register(CLanguage())
 }
 
 // PlainLanguage is the fallback language with no syntax coloring.
