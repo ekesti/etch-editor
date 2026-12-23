@@ -1,24 +1,35 @@
-# etch-editor (`ekesti.dev/etch-editor`)
+# ekesti.dev/etch-editor
 
-A headless, styleless-first code editor and diff viewer for [Etch](https://ekesti.dev/etch), written in pure Go (`CGO_ENABLED=0`).
+A full-featured, strictly layered, **headless/styleless-first** code editor and diff viewer for [Etch](https://ekesti.dev/etch).
 
-## Layered Architecture
+## Architecture (Strict Bottom-Up Import DAG)
 
-Every layer below `view` has **zero UI/GPU dependencies** and is enforced by `TestLayerImportDAG` in `imports_test.go`:
+Enforced continuously by `TestLayerImportDAG` in [imports_test.go](imports_test.go):
 
-| Layer | Package | Responsibility | Allowed Internal Imports |
+| Layer | Package | Imports | Responsibilities |
 | :--- | :--- | :--- | :--- |
-| **L0** | `buffer` | Persistent copy-on-write Rope, `O(1)` immutable goroutine-safe `Snapshot`, Byte/Rune/UTF-16/`Pos` coordinates, atomic `Edit` & `EditRemote`, grouped/named Undo/Redo, CRLF/LF preservation, indent detection | stdlib only |
-| **L1** | `syntax` | Pluggable `Language`, `Highlighter` (line-state & incremental), `TokenKind`, `BracketMatcher`, `Folder`, `Indenter`, `SyntaxSelector`, plus reference tokenizers | `buffer` |
-| **L2** | `model` | Headless editor state: `DisplayMap` (folds, soft wrap, inlays, inline replacements, inter-line blocks), multi-cursor & selections, commands & keymap, modal `OnInput` hook, Find/Replace, snippet tabstops, annotations/diagnostics/gutter marks/links, headless completion/hover/find/goto controllers | `buffer`, `syntax` |
-| **L2** | `diff` | Pure Myers/Patience line diff + word-level inline diff, `IgnoreWhitespace`, unified `FilePatch` parser/applier, collapsible context alignment, editable `DiffState` | `buffer`, `syntax`, `model` |
-| **L3** | `view` | Headless Etch UI adapter (`Editor` & `DiffView`): viewport-only `ui.Canvas` painter with per-line `gfx/text` LRU shaping, L1 `ScrollState` & L1 `CurveStep` caret blink/glide, mounted `Replacement`/`Block` overlays, headless `*Parts` render slots, `sys/input.TextInputClient` (UTF-16 IME), and `ui.AccessProvider` | `buffer`, `syntax`, `model`, `diff`, public `ekesti.dev/etch/*` |
+| **L0** | `buffer` | stdlib only | Persistent CoW B-Tree rope, lock-free `O(1)` immutable `Snapshot`s, `O(log N)` byte/rune/UTF-16/line coords, mixed `LF`/`CRLF`/`CR` preservation, coalescing/named Undo/Redo, `EditRemote` undo rebasing, `ChangesSince`, `DetectIndent`. |
+| **L1** | `syntax` | `buffer` | Pluggable `Language`, `Tokenizer`, incremental `LineHighlighter` (early state convergence), `MatchBracket`, `IndentFolder`, `BraceFolder`, `BraceIndenter`, built-in Go/JS/TS/Python/JSON/Markdown/Plain languages. |
+| **L2** | `model` | `buffer`, `syntax` | Headless `State` (shared-buffer multi-view sync), multi-cursor selections & editing commands, `InputEvent` + `OnInput` modal Vim hook, `Keymap`, `DisplayMap` (folds, soft wrap, inlays, replacements, inter-line blocks, sticky headers), `FindState`, `SnippetSession`, semantic styleless annotations, `CompletionState`, `HoverState`, `GoToLineState`. |
+| **L2** | `diff` | `buffer`, `syntax`, `model` | Pure Myers `O(ND)` line diff (`IgnoreWhitespace`), word-level `DiffWords`, unified `ParseUnifiedDiff`, `GutterDiff` (git gutter marks), headless `DiffState` (split & unified alignment, collapsible context separators, live re-diff, hunk Revert/Accept, inter-line review blocks). |
+| **L3** | `view` | `buffer`, `syntax`, `model`, `diff`, public `ekesti.dev/etch/*` | GPU-canvas `Editor` & `DiffView` with bounded per-line `gfx/text` shaping LRU, L1 `ScrollState`, L1 `CurveStep` caret blink & `ui.Spring` caret glide (0 L2 parent rebuilds), UTF-16 `TextInputClient` IME, virtual `AccessProvider` line boxes, mounted interactive `Block`/`Replacement` widgets, minimap, sticky headers, and headless `*Parts` render callbacks. |
+
+## Performance & Etch Best Practices
+
+- **Zero L2 parent rebuilds on scroll, caret blink, or caret glide:** `Editor` and `DiffView` drive scrolling through L1 `ui.ScrollState` + `Canvas.Draw` (`Ref.RequestDraw`), caret blink through L1 `ui.Tween(CurveStep)`, and optional caret glide through L1 `ui.Spring`.
+- **O(visible lines) shaping & rendering:** Only rows intersecting the active viewport are tokenized, shaped (via a bounded 512-entry LRU cache), and painted via `Canvas.DrawTextColored`.
+- **Pure Go (`CGO_ENABLED=0`) & zero internal imports:** Verified across macOS, Linux, and Windows builds, with `-race` and `uitest.AssertNoDevWarnings` gates.
 
 ## Verification
 
-```sh
+```bash
 CGO_ENABLED=0 go build ./...
 CGO_ENABLED=0 go vet ./...
 CGO_ENABLED=0 go test -count=1 ./...
 CGO_ENABLED=1 go test -race -count=1 ./...
 ```
+
+## Examples
+
+- `go run ./examples/code-editor`
+- `go run ./examples/diff-viewer`
