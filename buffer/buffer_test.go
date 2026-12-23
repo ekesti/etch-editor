@@ -344,3 +344,47 @@ func BenchmarkLargeBuffer100KLinesEditAndSnapshot(b *testing.B) {
 		buf.Edit(Edit{Start: mid, End: mid + 1, Text: ""})
 	}
 }
+
+func TestBufferConvenienceAndUndoToSavedClearsModified(t *testing.T) {
+	t.Parallel()
+
+	b := New("hello\nworld\n")
+	if b.Modified() {
+		t.Fatal("fresh buffer should not be modified")
+	}
+	if string(b.Bytes()) != "hello\nworld\n" {
+		t.Fatalf("Bytes = %q", string(b.Bytes()))
+	}
+	if got := b.Slice(6, 11); got != "world" {
+		t.Fatalf("Slice(6,11) = %q, want world", got)
+	}
+	if off := b.Offset(Pos{Line: 1, Col: 2}); off != 8 {
+		t.Fatalf("Offset(1,2) = %d, want 8", off)
+	}
+	if pos := b.Pos(8); pos != (Pos{Line: 1, Col: 2}) {
+		t.Fatalf("Pos(8) = %+v, want {1,2}", pos)
+	}
+
+	b.Edit(Edit{Start: 5, End: 5, Text: "!"})
+	if !b.Modified() {
+		t.Fatal("expected Modified() == true after edit")
+	}
+	b.Undo()
+	if b.Modified() {
+		t.Fatal("expected Modified() == false after undoing back to saved state")
+	}
+
+	b.Edit(Edit{Start: 0, End: 5, Text: "HELLO"})
+	b.MarkSaved()
+	if b.Modified() {
+		t.Fatal("expected Modified() == false right after MarkSaved")
+	}
+	b.Undo()
+	if !b.Modified() {
+		t.Fatal("expected Modified() == true when undoing past saved state")
+	}
+	b.Redo()
+	if b.Modified() {
+		t.Fatal("expected Modified() == false when redoing back to saved state")
+	}
+}

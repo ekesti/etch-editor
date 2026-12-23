@@ -412,6 +412,26 @@ func (b *Buffer) String() string {
 	return b.Snapshot().String()
 }
 
+// Bytes returns the full normalized UTF-8 text as a newly allocated byte slice.
+func (b *Buffer) Bytes() []byte {
+	return []byte(b.Snapshot().String())
+}
+
+// Slice returns normalized UTF-8 text in [start, end), clamped to valid bounds.
+func (b *Buffer) Slice(start, end int) string {
+	return b.Snapshot().Slice(start, end)
+}
+
+// Offset converts a 0-based (Line, Col) Pos into a clamped UTF-8 byte offset.
+func (b *Buffer) Offset(p Pos) int {
+	return b.Snapshot().PosToByte(p)
+}
+
+// Pos converts a byte offset into a 0-based (Line, Col) position.
+func (b *Buffer) Pos(off int) Pos {
+	return b.Snapshot().ByteToPos(off)
+}
+
 // LineEnding returns the dominant line ending.
 func (b *Buffer) LineEnding() LineEnding {
 	b.mu.Lock()
@@ -434,6 +454,9 @@ func (b *Buffer) IsDirty() bool {
 	defer b.mu.Unlock()
 	return !b.r.equal(b.savedRope) || !b.ends.equal(b.savedEnds)
 }
+
+// Modified is an alias for IsDirty.
+func (b *Buffer) Modified() bool { return b.IsDirty() }
 
 // SetCoalesceWindow configures the auto-coalesce window for consecutive typing
 // edits (default 500ms; <= 0 disables auto-coalescing).
