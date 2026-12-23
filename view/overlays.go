@@ -123,6 +123,11 @@ func (ctrl *editorCtrl) renderVisibleMountedWidgets(c *ui.Ctx) {
 				if !ok {
 					continue
 				}
+				// Zero-width prefix replacements shift the literal char right by rep.Width,
+				// so the widget itself sits directly before the shifted char.
+				if rep.End <= rep.Start {
+					rx -= max(rep.Width, 0)
+				}
 				key := rep.Key
 				if key == "" {
 					key = fmt.Sprintf("rep-%d-%d", rep.Start, ri)
@@ -153,7 +158,7 @@ func (ctrl *editorCtrl) renderVisibleMountedWidgets(c *ui.Ctx) {
 			ui.Box(c).
 				Absolute().
 				Pos(ctrl.gutterW+item.x, item.y).
-				Size(ui.Px(max(item.rep.Width, ctrl.lineH)), ui.Px(ctrl.lineH)).
+				Size(ui.Px(max(item.rep.Width, 1)), ui.Px(ctrl.lineH)).
 				Body(func() {
 					ctrl.opts.RenderReplacement(c, item.rep)
 				})

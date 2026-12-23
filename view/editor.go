@@ -26,6 +26,7 @@ const (
 // All fields have sensible zero-value defaults.
 type EditorOpts struct {
 	Theme             Theme
+	Controller        *EditorController
 	Scroll            *ui.ScrollState
 	ShowMinimap       bool
 	MinimapWidth      float32
@@ -39,6 +40,8 @@ type EditorOpts struct {
 
 	// Optional interaction hooks.
 	OnLinkClick   func(model.DocumentLink)
+	OnDefinition  func(offset int, pos buffer.Pos)
+	OnContextMenu func(offset int, pos buffer.Pos, localX, localY float32)
 	OnGutterClick func(line int, mods input.Modifiers)
 	OnHover       func(offset int, pos buffer.Pos, localX, localY float32)
 
@@ -107,6 +110,9 @@ func (ctrl *editorCtrl) init(st *model.State, opts EditorOpts, ts *text.System, 
 	ctrl.opts = opts
 	ctrl.ts = ts
 	ctrl.theme = resolveTheme(opts.Theme, dark)
+	if opts.Controller != nil {
+		opts.Controller.bind(ctrl)
+	}
 	if opts.Scroll != nil {
 		ctrl.scroll = opts.Scroll
 	} else {
@@ -287,13 +293,115 @@ func (ctrl *editorCtrl) docPosForByteOffset(snap buffer.Snapshot, off int) (x, y
 		}
 	}
 	line := snap.Line(row.BufferLine)
+	lineStart := snap.LineStart(row.BufferLine)
 	segStart := min(row.WrapStart, len(line))
 	segEnd := min(row.WrapEnd, len(line))
 	seg := line[segStart:segEnd]
 	relCol := max(min(pos.Col-segStart, len(seg)), 0)
 	indentPx := float32(row.WrapIndent) * ctrl.charW
-	px := codePadLeft + indentPx + ctrl.cache.xForByteCol(ctrl.ts, seg, relCol, ctrl.theme.Font)
+	px := codePadLeft + indentPx + ctrl.segXForCol(lineStart+segStart, seg, relCol)
 	return px, row.Y, true
+}
+
+// segXForCol returns the visual X offset for relCol within seg, accounting for
+// any inline model.Replacement widgets (both zero-width inserts like color
+// swatches before #RRGGBB and span replacements).
+func (ctrl *editorCtrl) segXForCol(segByteStart int, seg string, relCol int) float32 {
+	relCol = max(min(relCol, len(seg)), 0)
+	reps := ctrl.st.Replacements()
+	if len(reps) == 0 {
+		return ctrl.cache.xForByteCol(ctrl.ts, seg, relCol, ctrl.theme.Font)
+	}
+	segByteEnd := segByteStart + len(seg)
+	var x float32
+	cur := 0
+	for _, rep := range reps {
+		if rep.Start < segByteStart || rep.Start > segByteEnd {
+			continue
+		}
+		rs := rep.Start - segByteStart
+		re := min(max(rep.End-segByteStart, rs), len(seg))
+		if rs < cur {
+			continue
+		}
+		if relCol < rs {
+			return x + ctrl.cache.xForByteCol(ctrl.ts, seg[cur:rs], relCol-cur, ctrl.theme.Font)
+		}
+		if rs > cur {
+			x += ctrl.cache.xForByteCol(ctrl.ts, seg[cur:rs], rs-cur, ctrl.theme.Font)
+		}
+		if rs == re {
+			// Zero-width prefix widget (e.g. color swatch before "#61AFEF"):
+			// placing caret at rs sits immediately after the widget on the literal char.
+			x += max(rep.Width, 0)
+			cur = rs
+			if relCol == rs {
+				return x
+			}
+			continue
+		}
+		// Span replacement [rs, re):
+		if relCol <= rs {
+			return x
+		}
+		if relCol < re {
+			return x + max(rep.Width, 0)*0.5
+		}
+		x += max(rep.Width, 0)
+		cur = re
+	}
+	if relCol > cur {
+		x += ctrl.cache.xForByteCol(ctrl.ts, seg[cur:], relCol-cur, ctrl.theme.Font)
+	}
+	return x
+}
+
+// segColForX maps visual X within seg back to a UTF-8 byte column, mirroring segXForCol.
+func (ctrl *editorCtrl) segColForX(segByteStart int, seg string, targetX float32) int {
+	if targetX <= 0 || seg == "" {
+		return 0
+	}
+	reps := ctrl.st.Replacements()
+	if len(reps) == 0 {
+		return ctrl.cache.byteColForX(ctrl.ts, seg, targetX, ctrl.theme.Font)
+	}
+	segByteEnd := segByteStart + len(seg)
+	var x float32
+	cur := 0
+	for _, rep := range reps {
+		if rep.Start < segByteStart || rep.Start > segByteEnd {
+			continue
+		}
+		rs := rep.Start - segByteStart
+		re := min(max(rep.End-segByteStart, rs), len(seg))
+		if rs < cur {
+			continue
+		}
+		if rs > cur {
+			part := seg[cur:rs]
+			pw := ctrl.cache.xForByteCol(ctrl.ts, part, len(part), ctrl.theme.Font)
+			if targetX < x+pw {
+				return cur + ctrl.cache.byteColForX(ctrl.ts, part, targetX-x, ctrl.theme.Font)
+			}
+			x += pw
+		}
+		rw := max(rep.Width, 0)
+		if targetX < x+rw {
+			if rs == re {
+				return rs
+			}
+			if targetX < x+rw*0.5 {
+				return rs
+			}
+			return re
+		}
+		x += rw
+		cur = re
+	}
+	if cur < len(seg) {
+		return cur + ctrl.cache.byteColForX(ctrl.ts, seg[cur:], targetX-x, ctrl.theme.Font)
+	}
+	return len(seg)
 }
 
 func (ctrl *editorCtrl) localRectForByteRange(b0, b1 int) (geom.RectF, bool) {
@@ -340,12 +448,13 @@ func (ctrl *editorCtrl) byteOffsetForLocalPoint(localX, localY float32) (int, bo
 		return snap.LineStart(line), true
 	}
 	line := snap.Line(row.BufferLine)
+	lineStart := snap.LineStart(row.BufferLine)
 	segStart := min(row.WrapStart, len(line))
 	segEnd := min(row.WrapEnd, len(line))
 	seg := line[segStart:segEnd]
 	indentPx := float32(row.WrapIndent) * ctrl.charW
 	docX := localX - ctrl.gutterW + sx - codePadLeft - indentPx
-	relCol := ctrl.cache.byteColForX(ctrl.ts, seg, docX, ctrl.theme.Font)
+	relCol := ctrl.segColForX(lineStart+segStart, seg, docX)
 	return snap.PosToByte(buffer.Pos{Line: row.BufferLine, Col: segStart + relCol}), true
 }
 
@@ -406,8 +515,9 @@ func Editor(c *ui.Ctx, st *model.State, opts ...EditorOpts) ui.Node {
 		Focusable().
 		Cursor(input.CursorText).
 		TextInput(ui.TextInputOpts{
-			Client:  &ctrl.ime,
-			Purpose: input.TextPurposeMultiline,
+			Client:        &ctrl.ime,
+			Purpose:       input.TextPurposeMultiline,
+			NoInputMethod: st.Options.NoInputMethod,
 		}).
 		Access(ui.Access{
 			Role:  input.RoleTextField,
@@ -488,13 +598,24 @@ func Editor(c *ui.Ctx, st *model.State, opts ...EditorOpts) ui.Node {
 
 									targetX := ctrl.gutterW + cx
 									targetY := cy + 1
+									caretW := float32(2)
 									caretH := max(ctrl.lineH-2, 10)
+									caretCol := ctrl.theme.Caret
+									switch st.Options.CursorShape {
+									case model.CursorBlock:
+										caretW = max(ctrl.charW, 6)
+										caretCol = ctrl.theme.Caret.WithAlpha(0.55)
+									case model.CursorUnderline:
+										caretW = max(ctrl.charW, 6)
+										caretH = 2.5
+										targetY = cy + ctrl.lineH - 3.5
+									}
 
 									caret := ui.Box(c).
 										Absolute().
 										PassThrough().
-										Size(ui.Px(2), ui.Px(caretH)).
-										Bg(ctrl.theme.Caret)
+										Size(ui.Px(caretW), ui.Px(caretH)).
+										Bg(caretCol)
 
 									if o.CaretGlide && !reduceMotion {
 										xCh := ui.Spring(c, targetX, ui.SpringSnappy())

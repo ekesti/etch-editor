@@ -36,7 +36,20 @@ func (ctrl *editorCtrl) buildInput() ui.Input {
 }
 
 func (ctrl *editorCtrl) handlePointerDown(ev *ui.InputEvent) {
-	if ctrl.st == nil || ev.Button != input.ButtonPrimary {
+	if ctrl.st == nil {
+		return
+	}
+	if ev.Button == input.ButtonSecondary {
+		ctrl.rootRef.Focus()
+		if ctrl.opts.OnContextMenu != nil {
+			if off, ok := ctrl.byteOffsetForLocalPoint(ev.LocalX, ev.LocalY); ok {
+				ctrl.opts.OnContextMenu(off, ctrl.st.Snapshot().ByteToPos(off), ev.LocalX, ev.LocalY)
+				ev.StopPropagation()
+			}
+		}
+		return
+	}
+	if ev.Button != input.ButtonPrimary {
 		return
 	}
 	ctrl.rootRef.Focus()
@@ -104,7 +117,16 @@ func (ctrl *editorCtrl) handlePointerDown(ev *ui.InputEvent) {
 		}
 	}
 
-	// Cmd/Ctrl+Click: check DocumentLink first, otherwise add multi-cursor caret!
+	// Alt/Option+Click: add a multi-cursor caret.
+	if ev.Mods&input.ModAlt != 0 {
+		sels := append(ctrl.st.Selections(), model.Caret(off))
+		ctrl.st.SetSelections(sels...)
+		ctrl.notifyChanged(false)
+		ev.StopPropagation()
+		return
+	}
+
+	// Cmd/Ctrl+Click: DocumentLink -> OnDefinition -> fallback multi-cursor caret.
 	primaryMod := input.ModCtrl
 	if isMacPlatform() {
 		primaryMod = input.ModSuper
@@ -118,6 +140,11 @@ func (ctrl *editorCtrl) handlePointerDown(ev *ui.InputEvent) {
 				ev.StopPropagation()
 				return
 			}
+		}
+		if ctrl.opts.OnDefinition != nil {
+			ctrl.opts.OnDefinition(off, ctrl.st.Snapshot().ByteToPos(off))
+			ev.StopPropagation()
+			return
 		}
 		sels := append(ctrl.st.Selections(), model.Caret(off))
 		ctrl.st.SetSelections(sels...)

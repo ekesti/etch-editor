@@ -41,6 +41,17 @@ func (ctrl *editorCtrl) paintCodeViewport(cv *ui.Canvas, rect geom.RectF) {
 	})
 	defer cv.PopClip()
 
+	// Column wrap guides (e.g., 80 / 100 / 120 character rulers).
+	for _, guideCol := range ctrl.st.Options.WrapGuides {
+		if guideCol <= 0 {
+			continue
+		}
+		gx := codeX + codePadLeft + float32(guideCol)*ctrl.charW - sx
+		if gx >= codeX && gx <= codeX+codeW {
+			cv.Line([2]float32{gx, codeY}, [2]float32{gx, codeY + codeH}, 1, ctrl.theme.IndentGuide)
+		}
+	}
+
 	first, last := dm.VisibleRows(sy, sy+codeH)
 	primaryPos := snap.ByteToPos(ctrl.st.PrimarySelection().Head)
 	sels := ctrl.st.Selections()
@@ -98,8 +109,8 @@ func (ctrl *editorCtrl) paintCodeViewport(cv *ui.Canvas, rect geom.RectF) {
 			}
 			c0 := max(b0-segByteStart, 0)
 			c1 := min(b1-segByteStart, len(segText))
-			x0 := textX + ctrl.cache.xForByteCol(ctrl.ts, segText, c0, ctrl.theme.Font)
-			x1 := textX + ctrl.cache.xForByteCol(ctrl.ts, segText, c1, ctrl.theme.Font)
+			x0 := textX + ctrl.segXForCol(segByteStart, segText, c0)
+			x1 := textX + ctrl.segXForCol(segByteStart, segText, c1)
 			if b1 > segByteEnd && row.WrapEnd >= len(lineText) {
 				// Extend slightly past EOL to show newline selection.
 				x1 += ctrl.charW * 0.5
@@ -182,36 +193,36 @@ func (ctrl *editorCtrl) paintCodeViewport(cv *ui.Canvas, rect geom.RectF) {
 			ctrl.paintIndentGuides(cv, lineText, textX, rowY, row.Height)
 		}
 
-		// 8. Syntax-colored text line via Canvas.DrawTextColored.
+		// 8. Syntax-colored text line via Canvas.DrawTextColored (splitting around inline Replacements).
 		if segText != "" {
-			if lay := ctrl.cache.get(ctrl.ts, segText, ctrl.theme.Font); lay != nil {
-				ctrl.tokScratch = ctrl.st.LineTokens(snap, lineIdx, ctrl.tokScratch[:0])
-				// Adjust contiguous end-offset tokens relative to wrapped segment if needed.
-				if segStart > 0 {
-					adj := ctrl.tokScratch[:0]
-					prevEnd := 0
-					for _, t := range ctrl.tokScratch {
-						ts, te := prevEnd, t.End
-						prevEnd = t.End
-						if te <= segStart || ts >= segEnd {
-							continue
-						}
-						adj = append(adj, syntax.Token{
-							End:  min(te-segStart, len(segText)),
-							Kind: t.Kind,
-						})
+			ctrl.tokScratch = ctrl.st.LineTokens(snap, lineIdx, ctrl.tokScratch[:0])
+			if segStart > 0 {
+				adj := ctrl.tokScratch[:0]
+				prevEnd := 0
+				for _, t := range ctrl.tokScratch {
+					ts, te := prevEnd, t.End
+					prevEnd = t.End
+					if te <= segStart || ts >= segEnd {
+						continue
 					}
-					ctrl.tokScratch = adj
+					adj = append(adj, syntax.Token{
+						End:  min(te-segStart, len(segText)),
+						Kind: t.Kind,
+					})
 				}
-				ctrl.spanScratch = tokensToColorSpans(segText, ctrl.tokScratch, &ctrl.theme, ctrl.spanScratch[:0])
-				textY := rowY + max((row.Height-ctrl.theme.Font.FontSize()*1.2)*0.5, 0)
-				cv.DrawTextColored(textX, textY, lay, ctrl.theme.Foreground, ctrl.spanScratch)
+				ctrl.tokScratch = adj
 			}
+			textY := rowY + max((row.Height-ctrl.theme.Font.FontSize()*1.2)*0.5, 0)
+			ctrl.paintSegTextWithReplacements(cv, segByteStart, segText, ctrl.tokScratch, textX, textY)
 		}
 
-		// 9. Optional invisible whitespace indicators.
-		if ctrl.opts.ShowWhitespace && segText != "" {
-			ctrl.paintWhitespace(cv, segText, textX, rowY, row.Height)
+		// 9. Optional invisible whitespace indicators (All / Selection / Trailing).
+		wsMode := ctrl.st.Options.Whitespace
+		if wsMode == model.WhitespaceNone && ctrl.opts.ShowWhitespace {
+			wsMode = model.WhitespaceAll
+		}
+		if wsMode != model.WhitespaceNone && segText != "" {
+			ctrl.paintWhitespaceMode(cv, wsMode, segByteStart, segText, sels, textX, rowY, row.Height)
 		}
 
 		// 10. Inline DocumentLink underlines.
@@ -239,12 +250,12 @@ func (ctrl *editorCtrl) paintCodeViewport(cv *ui.Canvas, rect geom.RectF) {
 
 		// End-of-line virtual decorations (only on last wrapped row of buffer line).
 		if row.WrapEnd >= len(lineText) {
-			eolX := textX + ctrl.cache.xForByteCol(ctrl.ts, segText, len(segText), ctrl.theme.Font)
+			eolX := textX + ctrl.segXForCol(segByteStart, segText, len(segText))
 
 			// 13. Inline inlays on this line.
 			for _, inl := range ctrl.st.Inlays() {
 				if inl.Offset >= segByteStart && inl.Offset <= segByteEnd {
-					ix := textX + ctrl.cache.xForByteCol(ctrl.ts, segText, inl.Offset-segByteStart, ctrl.theme.Font)
+					ix := textX + ctrl.segXForCol(segByteStart, segText, inl.Offset-segByteStart)
 					if inl.Offset == segByteEnd {
 						ix = eolX + 6
 						eolX += float32(len(inl.Text))*ctrl.charW*0.85 + 14
@@ -288,12 +299,25 @@ func (ctrl *editorCtrl) paintCodeViewport(cv *ui.Canvas, rect geom.RectF) {
 			if y+ctrl.lineH < codeY || y > codeY+codeH {
 				continue
 			}
+			cw := float32(2)
+			ch := max(ctrl.lineH-2, 10)
+			cyOff := float32(1)
+			col := ctrl.theme.Caret.WithAlpha(0.85)
+			switch ctrl.st.Options.CursorShape {
+			case model.CursorBlock:
+				cw = max(ctrl.charW, 6)
+				col = ctrl.theme.Caret.WithAlpha(0.45)
+			case model.CursorUnderline:
+				cw = max(ctrl.charW, 6)
+				ch = 2.5
+				cyOff = ctrl.lineH - 3.5
+			}
 			cv.FillRect(geom.RectF{
 				X: float64(codeX + cx - sx),
-				Y: float64(y + 1),
-				W: 2,
-				H: float64(max(ctrl.lineH-2, 10)),
-			}, ctrl.theme.Caret.WithAlpha(0.85))
+				Y: float64(y + cyOff),
+				W: float64(cw),
+				H: float64(ch),
+			}, col)
 		}
 	}
 }
@@ -533,15 +557,99 @@ done:
 	}
 }
 
-func (ctrl *editorCtrl) paintWhitespace(cv *ui.Canvas, seg string, textX, rowY, rowH float32) {
+func (ctrl *editorCtrl) paintSegTextWithReplacements(cv *ui.Canvas, segByteStart int, segText string, toks []syntax.Token, textX, textY float32) {
+	reps := ctrl.st.Replacements()
+	segByteEnd := segByteStart + len(segText)
+	hasOnSeg := false
+	for _, rep := range reps {
+		if rep.Start >= segByteStart && rep.Start <= segByteEnd {
+			hasOnSeg = true
+			break
+		}
+	}
+	if !hasOnSeg {
+		if lay := ctrl.cache.get(ctrl.ts, segText, ctrl.theme.Font); lay != nil {
+			ctrl.spanScratch = tokensToColorSpans(segText, toks, &ctrl.theme, ctrl.spanScratch[:0])
+			cv.DrawTextColored(textX, textY, lay, ctrl.theme.Foreground, ctrl.spanScratch)
+		}
+		return
+	}
+
+	drawPiece := func(pStart, pEnd int, x float32) float32 {
+		if pEnd <= pStart {
+			return x
+		}
+		part := segText[pStart:pEnd]
+		if lay := ctrl.cache.get(ctrl.ts, part, ctrl.theme.Font); lay != nil {
+			var sub []syntax.Token
+			prev := 0
+			for _, t := range toks {
+				ts, te := prev, t.End
+				prev = t.End
+				if te <= pStart || ts >= pEnd {
+					continue
+				}
+				sub = append(sub, syntax.Token{End: min(te-pStart, len(part)), Kind: t.Kind})
+			}
+			ctrl.spanScratch = tokensToColorSpans(part, sub, &ctrl.theme, ctrl.spanScratch[:0])
+			cv.DrawTextColored(x, textY, lay, ctrl.theme.Foreground, ctrl.spanScratch)
+		}
+		return x + ctrl.cache.xForByteCol(ctrl.ts, part, len(part), ctrl.theme.Font)
+	}
+
+	x := textX
+	cur := 0
+	for _, rep := range reps {
+		if rep.Start < segByteStart || rep.Start > segByteEnd {
+			continue
+		}
+		rs := rep.Start - segByteStart
+		re := min(max(rep.End-segByteStart, rs), len(segText))
+		if rs < cur {
+			continue
+		}
+		x = drawPiece(cur, rs, x)
+		x += max(rep.Width, 0)
+		cur = re
+	}
+	drawPiece(cur, len(segText), x)
+}
+
+func (ctrl *editorCtrl) paintWhitespaceMode(cv *ui.Canvas, mode model.WhitespaceMode, segByteStart int, seg string, sels []model.Selection, textX, rowY, rowH float32) {
 	midY := rowY + rowH*0.5
+	trailingStart := len(seg)
+	if mode == model.WhitespaceTrailing {
+		for trailingStart > 0 && (seg[trailingStart-1] == ' ' || seg[trailingStart-1] == '\t') {
+			trailingStart--
+		}
+		if trailingStart == len(seg) {
+			return
+		}
+	}
+	inSelection := func(b int) bool {
+		for _, sel := range sels {
+			if !sel.Empty() && b >= sel.Start() && b < sel.End() {
+				return true
+			}
+		}
+		return false
+	}
 	for i := 0; i < len(seg); i++ {
+		if seg[i] != ' ' && seg[i] != '\t' {
+			continue
+		}
+		if mode == model.WhitespaceTrailing && i < trailingStart {
+			continue
+		}
+		if mode == model.WhitespaceSelection && !inSelection(segByteStart+i) {
+			continue
+		}
 		if seg[i] == ' ' {
-			x := textX + ctrl.cache.xForByteCol(ctrl.ts, seg, i, ctrl.theme.Font) + ctrl.charW*0.5
+			x := textX + ctrl.segXForCol(segByteStart, seg, i) + ctrl.charW*0.5
 			cv.FillCircle(x, midY, 1.1, ctrl.theme.Whitespace)
 		} else if seg[i] == '\t' {
-			x0 := textX + ctrl.cache.xForByteCol(ctrl.ts, seg, i, ctrl.theme.Font) + 2
-			x1 := textX + ctrl.cache.xForByteCol(ctrl.ts, seg, i+1, ctrl.theme.Font) - 3
+			x0 := textX + ctrl.segXForCol(segByteStart, seg, i) + 2
+			x1 := textX + ctrl.segXForCol(segByteStart, seg, i+1) - 3
 			if x1 > x0+2 {
 				cv.Line([2]float32{x0, midY}, [2]float32{x1, midY}, 1, ctrl.theme.Whitespace)
 			}

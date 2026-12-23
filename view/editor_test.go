@@ -328,3 +328,93 @@ func TestEditorMountedBlocksReplacementsAndOverlays(t *testing.T) {
 	_ = tv.MustFindByTestID(t, "mounted-swatch")
 	tv.AssertNoDevWarnings(t)
 }
+
+func TestEditorControllerCursorShapesReplacementShiftAndContextMenu(t *testing.T) {
+	t.Parallel()
+
+	var sb strings.Builder
+	sb.WriteString("color: #61AFEF;\n")
+	for i := 1; i < 60; i++ {
+		fmt.Fprintf(&sb, "line %02d   \n", i)
+	}
+	buf := buffer.New(sb.String())
+	st := model.NewState(buf)
+	st.SetLanguage(syntax.Named("css"))
+	st.Options.CursorShape = model.CursorBlock
+	st.Options.NoInputMethod = true
+	st.Options.Whitespace = model.WhitespaceTrailing
+	st.Options.WrapGuides = []int{40, 80}
+
+	// Zero-width color swatch inserted directly before "#61AFEF" (byte offset 7).
+	st.SetReplacements([]model.Replacement{
+		{Start: 7, End: 7, Width: 16, Key: "color-0", Data: "#61AFEF"},
+	})
+
+	var edCtrl view.EditorController
+	ctxMenuLine := -1
+	tv, err := uitest.NewTestRoot(func(c *ui.Ctx) {
+		ui.Box(c).Fill().Body(func() {
+			view.Editor(c, st, view.EditorOpts{
+				TestID:     "ctrl-ed",
+				Controller: &edCtrl,
+				OnContextMenu: func(_ int, pos buffer.Pos, _, _ float32) {
+					ctxMenuLine = pos.Line
+				},
+				RenderReplacement: func(c *ui.Ctx, r model.Replacement) {
+					ui.Box(c).TestID("swatch-btn").Fill().Bg(ui.Hex(0x61AFEF))
+				},
+			}).Fill()
+		})
+	}, uitest.TestRootOpts{
+		Width:   720,
+		Height:  300,
+		Backend: uitest.BackendSoftware,
+	})
+	if err != nil {
+		t.Fatalf("NewTestRoot: %v", err)
+	}
+	defer tv.Close()
+
+	tv.StepFrame(16 * time.Millisecond)
+
+	// Verify NoInputMethod is respected when focused (for Vim Normal mode).
+	edCtrl.Focus()
+	tv.StepFrame(16 * time.Millisecond)
+	if ti := tv.Harness().TextInputState(); !ti.NoInputMethod {
+		t.Fatalf("expected NoInputMethod=true for Vim normal mode, got %+v", ti)
+	}
+
+	// Verify TextRect for '#' (offset 7) sits strictly to the right of the 16px swatch!
+	hashRect, ok := edCtrl.TextRect(buffer.Range{Start: 7, End: 8})
+	swatchNode := tv.MustFindByTestID(t, "swatch-btn")
+	if !ok {
+		t.Fatal("TextRect(7..8) failed")
+	}
+	if hashRect.X < swatchNode.Bounds.X+swatchNode.Bounds.W-1 {
+		t.Fatalf("literal '#' at X=%.1f overlaps swatch [%.1f..%.1f]",
+			hashRect.X, swatchNode.Bounds.X, swatchNode.Bounds.X+swatchNode.Bounds.W)
+	}
+
+	// Verify EditorController scrolling & VisibleLines.
+	edCtrl.RevealLine(40, view.RevealTop)
+	tv.StepFrame(16 * time.Millisecond)
+	first, last := edCtrl.VisibleLines()
+	if first < 38 || first > 42 || last <= first {
+		t.Fatalf("VisibleLines after RevealLine(40, Top) = (%d, %d)", first, last)
+	}
+	if edCtrl.ViewportHeight() < 250 {
+		t.Fatalf("ViewportHeight = %.1f", edCtrl.ViewportHeight())
+	}
+
+	// Verify right-click OnContextMenu fires.
+	tv.RightClickAt(200, 40)
+	if ctxMenuLine < 0 {
+		t.Fatal("expected OnContextMenu to fire on secondary click")
+	}
+
+	// Switch to CursorUnderline and verify software render & zero DevWarnings.
+	st.Options.CursorShape = model.CursorUnderline
+	edCtrl.Refresh()
+	tv.StepFrame(16 * time.Millisecond)
+	tv.AssertNoDevWarnings(t)
+}
