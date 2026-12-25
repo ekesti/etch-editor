@@ -46,7 +46,7 @@ jobs:
 
       - name: check public APIs only
         run: |
-          if grep -rn "ekesti.dev/etch/internal/" --include="*.go" .; then
+          if go list -f '{{range .Imports}}{{$.ImportPath}} -> {{.}}{{"\n"}}{{end}}' ./... | grep -E ' -> ekesti\.dev/etch/internal/'; then
             echo "::error::packages must not import ekesti.dev/etch/internal/"
             exit 1
           fi
