@@ -46,23 +46,24 @@ const (
 
 // Options configures a headless editor State. Zero values match standard IDE defaults.
 type Options struct {
-	ReadOnly            bool
-	TabSize             int
-	UseTabs             bool
-	IndentDetect        bool
-	SoftWrap            bool
-	WrapColumn          int
-	WrapIndent          WrapIndentMode
-	WrapGuides          []int
-	LineNumbers         LineNumbersMode
-	CursorShape         CursorShape
-	Whitespace          WhitespaceMode
-	NoInputMethod       bool
-	ScrollMargin        int
-	NoFolding           bool
-	AutoCloseBrackets   bool
-	HighlightActiveLine bool
-	Label               string
+	ReadOnly                    bool
+	TabSize                     int
+	UseTabs                     bool
+	IndentDetect                bool
+	SoftWrap                    bool
+	WrapColumn                  int
+	WrapIndent                  WrapIndentMode
+	WrapGuides                  []int
+	LineNumbers                 LineNumbersMode
+	CursorShape                 CursorShape
+	Whitespace                  WhitespaceMode
+	NoInputMethod               bool
+	ScrollMargin                int
+	DisableScrollBeyondLastLine bool
+	NoFolding                   bool
+	AutoCloseBrackets           bool
+	HighlightActiveLine         bool
+	Label                       string
 }
 
 // State is the complete headless controller for a code editor view.

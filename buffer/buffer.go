@@ -575,8 +575,8 @@ func (b *Buffer) EditWithSelections(edits []Edit, before, after []Range) uint64 
 		}
 		b.openTx.at = now
 	} else {
-		canCoalesce := len(steps) == 1 && isCoalescableStep(steps[0]) && b.coalesceWait > 0
-		if canCoalesce && len(b.undo) > 0 && b.tryCoalesceLocked(steps[0], after, now) {
+		canCoalesce := b.coalesceWait > 0 && (allStepsMatch(steps, isInsertStartStep) || allStepsMatch(steps, isPureBackspaceStep))
+		if canCoalesce && len(b.undo) > 0 && b.tryCoalesceLocked(steps, after, now) {
 			// Merged into previous undo transaction.
 		} else {
 			tx := undoTx{
@@ -1023,39 +1023,74 @@ func sliceLineEnds(le lineEnds, startLine, count int) lineEnds {
 	return lineEnds{defaultEnding: le.defaultEnding, runs: runs}
 }
 
-func isCoalescableStep(st undoStep) bool {
-	if st.endingsOnly {
-		return false
-	}
-	// Single-rune insertion (not newline/space boundary) or single-rune backspace.
-	if len(st.oldText) == 0 && len(st.newText) > 0 && !strings.ContainsAny(st.newText, "\n\t ") {
-		return utf8.RuneCountInString(st.newText) == 1
-	}
-	if len(st.newText) == 0 && len(st.oldText) > 0 && !strings.ContainsAny(st.oldText, "\n") {
-		return utf8.RuneCountInString(st.oldText) == 1
-	}
-	return false
+func isInsertStartStep(st undoStep) bool {
+	return !st.endingsOnly && len(st.newText) > 0 && !strings.ContainsAny(st.newText, "\n\t ") && utf8.RuneCountInString(st.newText) == 1
 }
 
-func (b *Buffer) tryCoalesceLocked(st undoStep, after []Range, now time.Time) bool {
-	last := &b.undo[len(b.undo)-1]
-	if !last.coalesce || len(last.steps) != 1 || now.Sub(last.at) > b.coalesceWait {
+func isPureInsertStep(st undoStep) bool {
+	return len(st.oldText) == 0 && isInsertStartStep(st)
+}
+
+func isPureBackspaceStep(st undoStep) bool {
+	return !st.endingsOnly && len(st.newText) == 0 && len(st.oldText) > 0 && !strings.ContainsAny(st.oldText, "\n") && utf8.RuneCountInString(st.oldText) == 1
+}
+
+func allStepsMatch(steps []undoStep, fn func(undoStep) bool) bool {
+	if len(steps) == 0 {
 		return false
 	}
-	prev := &last.steps[0]
-	// Contiguous typing forward.
-	if len(prev.oldText) == 0 && len(st.oldText) == 0 && st.start == prev.start+len(prev.newText) {
-		prev.newText += st.newText
+	for _, st := range steps {
+		if !fn(st) {
+			return false
+		}
+	}
+	return true
+}
+
+func (b *Buffer) tryCoalesceLocked(steps []undoStep, after []Range, now time.Time) bool {
+	last := &b.undo[len(b.undo)-1]
+	if !last.coalesce || len(last.steps) != len(steps) || now.Sub(last.at) > b.coalesceWait {
+		return false
+	}
+	// Contiguous typing forward across 1 or more cursors (including continuing
+	// immediately after an initial single-rune replacement of selected text).
+	if allStepsMatch(steps, isPureInsertStep) {
+		cumDelta := 0
+		for i := range steps {
+			prev := &last.steps[i]
+			if prev.endingsOnly || len(prev.newText) == 0 || steps[i].start != prev.start+len(prev.newText)+cumDelta {
+				return false
+			}
+			cumDelta += len(steps[i].newText)
+		}
+		cumDelta = 0
+		for i := range steps {
+			prev := &last.steps[i]
+			prev.start += cumDelta
+			prev.newText += steps[i].newText
+			cumDelta += len(steps[i].newText)
+		}
 		last.at = now
 		if len(after) > 0 {
 			last.afterSels = slices.Clone(after)
 		}
 		return true
 	}
-	// Contiguous backspace backward.
-	if len(prev.newText) == 0 && len(st.newText) == 0 && st.start+len(st.oldText) == prev.start {
-		prev.start = st.start
-		prev.oldText = st.oldText + prev.oldText
+	// Contiguous backspace backward across 1 or more cursors.
+	if allStepsMatch(steps, isPureBackspaceStep) {
+		cumDel := 0
+		for i := range steps {
+			prev := &last.steps[i]
+			if prev.endingsOnly || len(prev.newText) != 0 || len(prev.oldText) == 0 || steps[i].start+len(steps[i].oldText)+cumDel != prev.start {
+				return false
+			}
+			cumDel += len(steps[i].oldText)
+		}
+		for i := range steps {
+			prev := &last.steps[i]
+			prev.start = steps[i].start
+			prev.oldText = steps[i].oldText + prev.oldText
+		}
 		last.at = now
 		if len(after) > 0 {
 			last.afterSels = slices.Clone(after)

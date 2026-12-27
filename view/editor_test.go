@@ -434,3 +434,79 @@ func TestThemeFromLimnPalette(t *testing.T) {
 			th.Background, th.TokenColor(limn.Keyword), th.TokenColor(limn.String))
 	}
 }
+
+func TestEditorScrollBeyondLastLineAndPixelAlignedWrapGuide(t *testing.T) {
+	t.Parallel()
+
+	var sb strings.Builder
+	for i := range 25 {
+		fmt.Fprintf(&sb, "line %02d\n", i)
+	}
+	buf := buffer.New(sb.String())
+	st := model.NewState(buf)
+	st.Options.WrapGuides = []int{10}
+
+	var edCtrl view.EditorController
+	th := view.DefaultLightTheme()
+	th.Background = ui.RGBA(1, 1, 1, 1)
+	th.IndentGuide = ui.RGBA(0, 0, 0, 0.5)
+
+	tv, err := uitest.NewTestRoot(func(c *ui.Ctx) {
+		ui.Box(c).Fill().Body(func() {
+			view.Editor(c, st, view.EditorOpts{
+				TestID:     "guide-ed",
+				Controller: &edCtrl,
+				Theme:      th,
+			}).Fill()
+		})
+	}, uitest.TestRootOpts{
+		Width:   640,
+		Height:  700,
+		Backend: uitest.BackendSoftware,
+	})
+	if err != nil {
+		t.Fatalf("NewTestRoot: %v", err)
+	}
+	defer tv.Close()
+
+	tv.StepFrame(16 * time.Millisecond)
+
+	// Short 25-line file in a 700px viewport must scroll beyond last line by default.
+	targetY := edCtrl.LineTop(15)
+	edCtrl.SetScrollY(targetY)
+	tv.StepFrame(16 * time.Millisecond)
+	if got := edCtrl.ScrollY(); got < targetY-1 {
+		t.Fatalf("ScrollY() = %.1f after SetScrollY(%.1f), want scroll beyond last line", got, targetY)
+	}
+
+	// Verify 1px wrap guide renders crisply on a single pixel column at full IndentGuide alpha (~128 on white).
+	w, h, px := tv.Readback()
+	if w != 640 || h != 700 {
+		t.Fatalf("Readback size = %dx%d, want 640x700", w, h)
+	}
+	y := 550 // below all 25 lines (scrolled past), strictly clean background + wrap guide
+	var darkCols []int
+	for x := 60; x < 300; x++ {
+		off := (y*w + x) * 4
+		r, g, b := px[off], px[off+1], px[off+2]
+		if r < 240 && g < 240 && b < 240 {
+			darkCols = append(darkCols, x)
+		}
+	}
+	if len(darkCols) != 1 {
+		t.Fatalf("expected crisp 1px wrap guide column, got %d columns: %v", len(darkCols), darkCols)
+	}
+	guideOff := (y*w + darkCols[0]) * 4
+	if r := px[guideOff]; r < 115 || r > 140 {
+		t.Fatalf("wrap guide pixel R=%d at x=%d, want ~128 (full 0.5 alpha on white)", r, darkCols[0])
+	}
+
+	// Disabling ScrollBeyondLastLine clamps short file scroll back to 0.
+	st.Options.DisableScrollBeyondLastLine = true
+	edCtrl.Refresh()
+	tv.StepFrame(16 * time.Millisecond)
+	if got := edCtrl.ScrollY(); got != 0 {
+		t.Fatalf("ScrollY() = %.1f with DisableScrollBeyondLastLine=true, want 0", got)
+	}
+	tv.AssertNoDevWarnings(t)
+}

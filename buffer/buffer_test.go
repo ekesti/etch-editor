@@ -388,3 +388,86 @@ func TestBufferConvenienceAndUndoToSavedClearsModified(t *testing.T) {
 		t.Fatal("expected Modified() == false when redoing back to saved state")
 	}
 }
+
+func TestMultiCursorUndoCoalescing(t *testing.T) {
+	t.Parallel()
+
+	// 1. Linked multi-cursor replacement of UTF-8 selections followed by typing
+	// must coalesce into a single atomic Undo/Redo transaction.
+	orig := "a名字b名字c名字d"
+	b := New(orig)
+	now := time.Unix(2000, 0)
+	b.nowFn = func() time.Time { return now }
+
+	s0 := strings.Index(orig, "名字")
+	s1 := s0 + len("名字") + 1
+	s2 := s1 + len("名字") + 1
+	l := len("名字")
+	before := []Range{{s0, s0 + l}, {s1, s1 + l}, {s2, s2 + l}}
+	word := "renamed"
+	cur := before
+	for idx, r := range word {
+		ch := string(r)
+		edits := make([]Edit, len(cur))
+		next := make([]Range, len(cur))
+		delta := 0
+		for i, sel := range cur {
+			edits[i] = Edit{Start: sel.Start, End: sel.End, Text: ch}
+			pos := sel.Start + delta + len(ch)
+			next[i] = Range{Start: pos, End: pos}
+			delta += len(ch) - (sel.End - sel.Start)
+		}
+		if idx > 0 {
+			now = now.Add(40 * time.Millisecond)
+		}
+		b.EditWithSelections(edits, cur, next)
+		cur = next
+	}
+	want := "arenamedbrenamedcrenamedd"
+	if got := b.String(); got != want {
+		t.Fatalf("after linked typing = %q, want %q", got, want)
+	}
+	ok, sels := b.Undo()
+	if !ok || b.String() != orig {
+		t.Fatalf("single Undo after linked typing: ok=%v got=%q want=%q", ok, b.String(), orig)
+	}
+	if len(sels) != 3 || sels[0] != before[0] || sels[1] != before[1] || sels[2] != before[2] {
+		t.Fatalf("Undo selections = %v, want %v", sels, before)
+	}
+	ok, sels = b.Redo()
+	if !ok || b.String() != want {
+		t.Fatalf("single Redo after linked typing: ok=%v got=%q want=%q", ok, b.String(), want)
+	}
+	if len(sels) != 3 || sels[0] != cur[0] || sels[1] != cur[1] || sels[2] != cur[2] {
+		t.Fatalf("Redo selections = %v, want %v", sels, cur)
+	}
+
+	// 2. Contiguous multi-cursor backspaces coalesce into a single Undo/Redo step.
+	now = now.Add(time.Second) // break coalesce window
+	for step := range 3 {
+		edits := make([]Edit, len(cur))
+		next := make([]Range, len(cur))
+		delta := 0
+		for i, sel := range cur {
+			edits[i] = Edit{Start: sel.Start - 1, End: sel.Start}
+			pos := sel.Start - 1 + delta
+			next[i] = Range{Start: pos, End: pos}
+			delta--
+		}
+		if step > 0 {
+			now = now.Add(40 * time.Millisecond)
+		}
+		b.EditWithSelections(edits, cur, next)
+		cur = next
+	}
+	wantAfterBS := "arenabrenacrenad"
+	if got := b.String(); got != wantAfterBS {
+		t.Fatalf("after multi-cursor backspace = %q, want %q", got, wantAfterBS)
+	}
+	if ok, _ := b.Undo(); !ok || b.String() != want {
+		t.Fatalf("single Undo of coalesced backspaces: ok=%v got=%q want=%q", ok, b.String(), want)
+	}
+	if ok, _ := b.Redo(); !ok || b.String() != wantAfterBS {
+		t.Fatalf("single Redo of coalesced backspaces: ok=%v got=%q want=%q", ok, b.String(), wantAfterBS)
+	}
+}

@@ -118,6 +118,15 @@ func (c *DiffController) Refresh() {
 	}
 }
 
+// ActiveSide returns the diff side (diff.SideNew or diff.SideOld) that most
+// recently received focus or pointer interaction, defaulting to diff.SideNew.
+func (c *DiffController) ActiveSide() diff.DiffSide {
+	if c == nil || c.dc == nil {
+		return diff.SideNew
+	}
+	return c.dc.activeSide
+}
+
 // DiffSeparatorParts exposes headless state and actions for RenderSeparator.
 type DiffSeparatorParts struct {
 	Info       diff.SeparatorInfo

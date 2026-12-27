@@ -46,9 +46,14 @@ func (ctrl *editorCtrl) paintCodeViewport(cv *ui.Canvas, rect geom.RectF) {
 		if guideCol <= 0 {
 			continue
 		}
-		gx := codeX + codePadLeft + float32(guideCol)*ctrl.charW - sx
-		if gx >= codeX && gx <= codeX+codeW {
-			cv.Line([2]float32{gx, codeY}, [2]float32{gx, codeY + codeH}, 1, ctrl.theme.IndentGuide)
+		gx := float32(math.Round(float64(codeX + codePadLeft + float32(guideCol)*ctrl.charW - sx)))
+		if gx >= codeX && gx < codeX+codeW {
+			cv.FillRect(geom.RectF{
+				X: float64(gx),
+				Y: float64(codeY),
+				W: 1,
+				H: float64(codeH),
+			}, ctrl.theme.IndentGuide)
 		}
 	}
 

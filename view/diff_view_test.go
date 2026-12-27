@@ -223,3 +223,52 @@ func TestDiffViewControllerOverviewMarksAndGutterRangeSelect(t *testing.T) {
 	_ = tv.MustFindByTestID(t, "diff-gutter-add")
 	tv.AssertNoDevWarnings(t)
 }
+
+func TestDiffControllerActiveSide(t *testing.T) {
+	t.Parallel()
+
+	var unbound view.DiffController
+	if got := unbound.ActiveSide(); got != diff.SideNew {
+		t.Fatalf("unbound ActiveSide() = %v, want SideNew", got)
+	}
+	var nilCtrl *view.DiffController
+	if got := nilCtrl.ActiveSide(); got != diff.SideNew {
+		t.Fatalf("nil ActiveSide() = %v, want SideNew", got)
+	}
+
+	ds := diff.New(buffer.New("alpha\nbeta\n"), buffer.New("alpha\nBETA\n"), nil)
+	ds.SetExpandUnchanged(true)
+	var dc view.DiffController
+	tv, err := uitest.NewTestRoot(func(c *ui.Ctx) {
+		ui.Box(c).Fill().Body(func() {
+			view.DiffView(c, ds, view.DiffViewOpts{
+				TestID:     "side-diff",
+				Controller: &dc,
+			}).Fill()
+		})
+	}, uitest.TestRootOpts{
+		Width:   800,
+		Height:  300,
+		Backend: uitest.BackendNoop,
+	})
+	if err != nil {
+		t.Fatalf("NewTestRoot: %v", err)
+	}
+	defer tv.Close()
+	tv.StepFrame(16 * time.Millisecond)
+
+	if got := dc.ActiveSide(); got != diff.SideNew {
+		t.Fatalf("initial ActiveSide() = %v, want SideNew", got)
+	}
+	// Click left (old) split pane -> SideOld.
+	tv.ClickAt(150, 20)
+	if got := dc.ActiveSide(); got != diff.SideOld {
+		t.Fatalf("after clicking left pane ActiveSide() = %v, want SideOld", got)
+	}
+	// Click right (new) split pane -> SideNew.
+	tv.ClickAt(600, 20)
+	if got := dc.ActiveSide(); got != diff.SideNew {
+		t.Fatalf("after clicking right pane ActiveSide() = %v, want SideNew", got)
+	}
+	tv.AssertNoDevWarnings(t)
+}

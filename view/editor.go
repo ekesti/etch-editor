@@ -180,7 +180,11 @@ func (ctrl *editorCtrl) updateLayoutMetrics() {
 	}
 
 	dm := ctrl.displayMap()
-	totalH := dm.TotalHeight() + ctrl.lineH*2
+	extraH := ctrl.lineH * 2
+	if !ctrl.st.Options.DisableScrollBeyondLastLine && ctrl.viewportH > ctrl.lineH {
+		extraH = max(extraH, ctrl.viewportH-ctrl.lineH)
+	}
+	totalH := dm.TotalHeight() + extraH
 	if totalH < ctrl.viewportH {
 		totalH = ctrl.viewportH
 	}
@@ -535,9 +539,13 @@ func Editor(c *ui.Ctx, st *model.State, opts ...EditorOpts) ui.Node {
 		OnLayout(func(bounds, _ geom.RectF) {
 			w, h := float32(bounds.W), float32(bounds.H)
 			if math.Abs(float64(w-ctrl.viewportW)) > 0.5 || math.Abs(float64(h-ctrl.viewportH)) > 0.5 {
+				prevW, prevH := ctrl.contentW, ctrl.contentH
 				ctrl.viewportW = w
 				ctrl.viewportH = h
 				ctrl.updateLayoutMetrics()
+				if math.Abs(float64(ctrl.contentW-prevW)) > 0.5 || math.Abs(float64(ctrl.contentH-prevH)) > 0.5 {
+					ctrl.rev.Set(ctrl.rev.Peek() + 1)
+				}
 				ctrl.canvasRef.RequestDraw()
 				ctrl.overlayRef.RequestDraw()
 			}
