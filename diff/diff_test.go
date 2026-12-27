@@ -322,3 +322,74 @@ func TestDiffCharsInlineModeAndFormatRoundTrip(t *testing.T) {
 		t.Fatalf("FormatHunkPatch failed round-trip:\n%s", hunk0Patch)
 	}
 }
+
+func TestDiffStateRevertAndAcceptEOFNewlineMatrix(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		old  string
+		new  string
+	}{
+		{"eof_insert_unterminated", "a", "a\nb"},
+		{"eof_insert_multi_unterminated", "a", "a\nb\nc"},
+		{"eof_insert_trailing_nl_from_unterminated", "a", "a\nb\n"},
+		{"eof_insert_only_trailing_nl", "a", "a\n"},
+		{"eof_insert_terminated", "a\n", "a\nb\n"},
+		{"eof_insert_drop_trailing_nl", "a\n", "a\nb"},
+		{"eof_delete_unterminated", "a\nb", "a"},
+		{"eof_delete_multi_unterminated", "a\nb\nc", "a"},
+		{"eof_delete_trailing_nl_to_unterminated", "a\nb\n", "a"},
+		{"eof_delete_only_trailing_nl", "a\n", "a"},
+		{"eof_delete_terminated", "a\nb\n", "a\n"},
+		{"eof_modify_add_trailing_nl", "a\nb", "a\nB\n"},
+		{"eof_modify_drop_trailing_nl", "a\nb\n", "a\nB"},
+		{"empty_to_unterminated", "", "a"},
+		{"empty_to_terminated", "", "a\n"},
+		{"unterminated_to_empty", "a", ""},
+		{"terminated_to_empty", "a\n", ""},
+		{"top_insert_unterminated", "b", "a\nb"},
+		{"top_delete_unterminated", "a\nb", "b"},
+		{"multi_hunk_with_eof_unterminated", "a\nb\nc", "A\nb\nc\nd"},
+		{"multi_hunk_with_eof_delete", "a\nb\nc\nd", "A\nb\nc"},
+	}
+
+	for _, tc := range cases {
+		t.Run("revert/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			oldBuf := buffer.New(tc.old)
+			newBuf := buffer.New(tc.new)
+			ds := diff.New(oldBuf, newBuf, nil)
+			ds.SetEditable(true, true)
+			for guard := 0; len(ds.Hunks()) > 0 && guard < 16; guard++ {
+				if !ds.RevertHunk(0) {
+					t.Fatalf("RevertHunk(0) returned false with %d hunks remaining", len(ds.Hunks()))
+				}
+			}
+			if got := newBuf.String(); got != tc.old {
+				t.Fatalf("RevertHunk(%q -> %q): got %q, want %q", tc.old, tc.new, got, tc.old)
+			}
+			if len(ds.Hunks()) != 0 {
+				t.Fatalf("expected 0 hunks after reverting all, got %+v", ds.Hunks())
+			}
+		})
+		t.Run("accept/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			oldBuf := buffer.New(tc.old)
+			newBuf := buffer.New(tc.new)
+			ds := diff.New(oldBuf, newBuf, nil)
+			ds.SetEditable(true, true)
+			for guard := 0; len(ds.Hunks()) > 0 && guard < 16; guard++ {
+				if !ds.AcceptHunk(0) {
+					t.Fatalf("AcceptHunk(0) returned false with %d hunks remaining", len(ds.Hunks()))
+				}
+			}
+			if got := oldBuf.String(); got != tc.new {
+				t.Fatalf("AcceptHunk(%q -> %q): got %q, want %q", tc.old, tc.new, got, tc.new)
+			}
+			if len(ds.Hunks()) != 0 {
+				t.Fatalf("expected 0 hunks after accepting all, got %+v", ds.Hunks())
+			}
+		})
+	}
+}

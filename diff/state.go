@@ -450,6 +450,72 @@ func (d *DiffState) ExpandSeparator(oldStart int, dir int, all bool) {
 	d.rebuildRows()
 }
 
+// hunkLineEdit computes the exact byte edit in dstSnap that replaces lines
+// [dstStart, dstEnd) with lines [srcStart, srcEnd) from srcSnap while
+// preserving trailing-newline semantics at EOF in both directions.
+func hunkLineEdit(dstSnap, srcSnap buffer.Snapshot, dstStart, dstEnd, srcStart, srcEnd int) buffer.Edit {
+	nDst := 0
+	if dstSnap.Len() > 0 {
+		nDst = dstSnap.LineCount()
+	}
+	nSrc := 0
+	if srcSnap.Len() > 0 {
+		nSrc = srcSnap.LineCount()
+	}
+	dstStart = max(0, min(dstStart, nDst))
+	dstEnd = max(dstStart, min(dstEnd, nDst))
+	srcStart = max(0, min(srcStart, nSrc))
+	srcEnd = max(srcStart, min(srcEnd, nSrc))
+
+	hasMid := srcStart < srcEnd
+	if !hasMid {
+		if dstStart == dstEnd {
+			return buffer.Edit{}
+		}
+		if dstEnd < nDst {
+			return buffer.Edit{
+				Start: dstSnap.LineStart(dstStart),
+				End:   dstSnap.LineStart(dstEnd),
+			}
+		}
+		if dstStart == 0 {
+			return buffer.Edit{Start: 0, End: dstSnap.Len()}
+		}
+		start := dstSnap.LineStart(dstStart)
+		if start > 0 && dstSnap.ByteAt(start-1) == '\n' {
+			start--
+		}
+		return buffer.Edit{Start: start, End: dstSnap.Len()}
+	}
+
+	midStart := srcSnap.LineStart(srcStart)
+	_, midEnd := srcSnap.LineRange(srcEnd - 1)
+	midText := srcSnap.Slice(midStart, midEnd)
+
+	if dstEnd < nDst {
+		return buffer.Edit{
+			Start: dstSnap.LineStart(dstStart),
+			End:   dstSnap.LineStart(dstEnd),
+			Text:  midText + "\n",
+		}
+	}
+	if dstStart == 0 {
+		return buffer.Edit{Start: 0, End: dstSnap.Len(), Text: midText}
+	}
+	if dstStart < nDst {
+		return buffer.Edit{
+			Start: dstSnap.LineStart(dstStart),
+			End:   dstSnap.Len(),
+			Text:  midText,
+		}
+	}
+	return buffer.Edit{
+		Start: dstSnap.Len(),
+		End:   dstSnap.Len(),
+		Text:  "\n" + midText,
+	}
+}
+
 // RevertHunk restores the old lines of hunk idx into the New buffer as a single
 // named undo step ("revert"). Returns false if idx is out of range or read-only.
 func (d *DiffState) RevertHunk(idx int) bool {
@@ -461,18 +527,10 @@ func (d *DiffState) RevertHunk(idx int) bool {
 		return false
 	}
 	h := d.hunks[idx]
-	oldSnap := d.Old.Snapshot()
-	newSnap := d.New.Snapshot()
-
-	rep := sliceLineBlock(oldSnap, h.OldStart, h.OldEnd)
-	start, end := lineBlockByteRange(newSnap, h.NewStart, h.NewEnd)
-	// Handle replacing at EOF without trailing newline cleanly.
-	if h.NewStart == h.NewEnd && h.NewStart > 0 && start == newSnap.Len() && newSnap.Len() > 0 && !strings.HasSuffix(newSnap.String(), "\n") && rep != "" {
-		rep = "\n" + strings.TrimSuffix(rep, "\n")
-	}
+	edit := hunkLineEdit(d.New.Snapshot(), d.Old.Snapshot(), h.NewStart, h.NewEnd, h.OldStart, h.OldEnd)
 
 	d.New.Transact("revert", func() {
-		_ = d.New.Edit(buffer.Edit{Start: start, End: end, Text: rep})
+		_ = d.New.Edit(edit)
 	})
 	d.Sync()
 	return true
@@ -486,17 +544,10 @@ func (d *DiffState) AcceptHunk(idx int) bool {
 		return false
 	}
 	h := d.hunks[idx]
-	oldSnap := d.Old.Snapshot()
-	newSnap := d.New.Snapshot()
-
-	rep := sliceLineBlock(newSnap, h.NewStart, h.NewEnd)
-	start, end := lineBlockByteRange(oldSnap, h.OldStart, h.OldEnd)
-	if h.OldStart == h.OldEnd && h.OldStart > 0 && start == oldSnap.Len() && oldSnap.Len() > 0 && !strings.HasSuffix(oldSnap.String(), "\n") && rep != "" {
-		rep = "\n" + strings.TrimSuffix(rep, "\n")
-	}
+	edit := hunkLineEdit(d.Old.Snapshot(), d.New.Snapshot(), h.OldStart, h.OldEnd, h.NewStart, h.NewEnd)
 
 	d.Old.Transact("accept", func() {
-		_ = d.Old.Edit(buffer.Edit{Start: start, End: end, Text: rep})
+		_ = d.Old.Edit(edit)
 	})
 	d.Sync()
 	return true
@@ -837,32 +888,6 @@ func splitSnapshotLines(snap buffer.Snapshot) []string {
 		out[i] = snap.Line(i)
 	}
 	return out
-}
-
-func sliceLineBlock(snap buffer.Snapshot, startLine, endLine int) string {
-	if startLine >= endLine || snap.Len() == 0 {
-		return ""
-	}
-	s, e := lineBlockByteRange(snap, startLine, endLine)
-	return snap.Slice(s, e)
-}
-
-func lineBlockByteRange(snap buffer.Snapshot, startLine, endLine int) (int, int) {
-	n := snap.LineCount()
-	if snap.Len() == 0 {
-		return 0, 0
-	}
-	if startLine >= n {
-		return snap.Len(), snap.Len()
-	}
-	start := snap.LineStart(startLine)
-	if endLine <= startLine {
-		return start, start
-	}
-	if endLine >= n {
-		return start, snap.Len()
-	}
-	return start, snap.LineStart(endLine)
 }
 
 // GutterStatus classifies a line's git-diff status relative to a base buffer.
